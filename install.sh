@@ -27,6 +27,11 @@
 #   PSS_SRC_DIR=<目录>   从本地目录取源码 (不下载); 默认用脚本自身所在目录
 #   PSS_PORT=<端口>      首选端口, 默认 9443
 #   PSS_REPO_RAW=<URL>   从远端取源码时的 raw 前缀
+#   PSS_TLS_CERT/PSS_TLS_KEY   可选 TLS 证书/私钥路径 (也可用 --cert/--key)
+#   PSS_TLS_MODE=auto|off|require  默认 auto: 配了 cert+key 就启用原生 TLS
+#   PSS_PUBLIC_BASE=URL  分享链接的对外前缀 (如 https://share.example.com)
+# 注意: 内核 share_client 当前走 http://127.0.0.1:<port> 管理 API；启用原生
+#       TLS 前请先升级调用方，或优先用 Nginx 在 443 终止 TLS 并反代到 HTTP 回环。
 # =============================================================
 set -uo pipefail
 
@@ -40,6 +45,11 @@ UNIT=/etc/systemd/system/$SERVICE.service
 PORT_FILE=/run/$SERVICE/port
 PREFERRED_PORT="${PSS_PORT:-9443}"
 REPO_RAW="${PSS_REPO_RAW:-https://raw.githubusercontent.com/mi1314cat/Share-Service/main}"
+TLS_MODE="${PSS_TLS_MODE:-}"
+TLS_CERT="${PSS_TLS_CERT:-}"
+TLS_KEY="${PSS_TLS_KEY:-}"
+PUBLIC_BASE="${PSS_PUBLIC_BASE:-}"
+UNINSTALL_ARGS=()
 
 _c(){ [[ -t 1 ]] && printf '\033[%sm%s\033[0m\n' "$1" "$2" || printf '%s\n' "$2"; }
 ok(){ _c 32 "  ✓ $1"; }
@@ -94,13 +104,80 @@ current_port(){
     [[ -z "$p" && -f "$PORT_FILE" ]] && p=$(head -1 "$PORT_FILE" 2>/dev/null)
     printf '%s' "${p:-$PREFERRED_PORT}"
 }
-health_json(){ curl -s --max-time 5 "http://127.0.0.1:$(current_port)/api/v1/health" 2>/dev/null; }
+
+env_val(){ # <file> <key>
+    [[ -f "$1" ]] || return 0
+    sed -n "s/^$2=//p" "$1" | head -1
+}
+
+validate_share_tls_pair(){
+    local cert="${1:-}" key="${2:-}"
+    [[ -n "$cert" && -n "$key" ]] || { err "TLS 需要同时提供 --cert 与 --key"; return 1; }
+    [[ -f "$cert" && -f "$key" ]] || { err "证书或私钥不存在: $cert / $key"; return 1; }
+    python3 - "$cert" "$key" <<'PY' || return 1
+import ssl, sys
+cert, key = sys.argv[1], sys.argv[2]
+try:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+except Exception as e:
+    print("TLS 证书/私钥无效或不配对: %s" % e, file=sys.stderr)
+    sys.exit(1)
+PY
+    openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 \
+        || { err "TLS 证书已过期或无法解析: $cert"; return 1; }
+    return 0
+}
+
+_probe_host_from_cert(){
+    local cert="$1" host
+    host="$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null \
+        | tr ',' '\n' | sed -n 's/.*DNS:\([^ ]*\).*/\1/p' | head -1)"
+    if [[ -z "$host" ]]; then
+        host="$(openssl x509 -in "$cert" -noout -subject 2>/dev/null \
+            | sed -n 's/.*CN *= *\([^,/]*\).*/\1/p' | head -1 | tr -d ' ')"
+    fi
+    [[ -z "$host" ]] && host="127.0.0.1"
+    [[ "$host" == \** ]] && host="www.${host#\*.}"
+    printf '%s' "$host"
+}
+
+https_json(){ # <port> <path> <cert>  信任校验证书，绝不 -k
+    local port="$1" path="$2" cert="$3" host out
+    host="$(_probe_host_from_cert "$cert")"
+    # 1) 系统 CA（公网证书/内网已信任 CA）
+    out="$(curl -sS --max-time 5 --resolve "$host:$port:127.0.0.1" \
+        "https://$host:$port$path" 2>/dev/null)" && { printf '%s' "$out"; return 0; }
+    # 2) 显式信任该证书本身（自签/内网证书）
+    out="$(curl -sS --max-time 5 --cacert "$cert" --resolve "$host:$port:127.0.0.1" \
+        "https://$host:$port$path" 2>/dev/null)" && { printf '%s' "$out"; return 0; }
+    return 1
+}
+
+health_json(){
+    local port cert key mode
+    port="$(current_port)"
+    cert="$(env_val "$ENV_FILE" SHARE_TLS_CERT)"
+    key="$(env_val "$ENV_FILE" SHARE_TLS_KEY)"
+    mode="$(env_val "$ENV_FILE" SHARE_TLS_MODE)"; [[ -z "$mode" ]] && mode="auto"
+    if [[ -n "$cert" && -n "$key" && "$mode" != "off" ]]; then
+        https_json "$port" "/api/v1/health" "$cert"
+    else
+        curl -s --max-time 5 "http://127.0.0.1:$port/api/v1/health" 2>/dev/null
+    fi
+}
 
 do_check() {
     echo "════ $SERVICE 状态 ════"
     if svc_installed; then ok "已安装 ($UNIT)"; else warn "未安装"; return 1; fi
     local p; p=$(current_port)
     printf '  端口      : %s\n' "$p"
+    local scheme="http" cert mode
+    cert="$(env_val "$ENV_FILE" SHARE_TLS_CERT)"
+    mode="$(env_val "$ENV_FILE" SHARE_TLS_MODE)"; [[ -z "$mode" ]] && mode="auto"
+    [[ -n "$cert" && "$mode" != "off" ]] && scheme="https"
+    printf '  协议      : %s\n' "$scheme"
     if [[ -f "$PORT_FILE" ]] && [[ "$(head -1 "$PORT_FILE" 2>/dev/null)" != "$p" ]]; then
         printf '  实际端口  : %s (端口回避后的值)\n' "$(head -1 "$PORT_FILE")"
     fi
@@ -139,6 +216,9 @@ fetch_src() { # <目标目录>
 # ---------------------------------------------------------------- 安装
 do_install() {
     echo "════ 安装 $SERVICE ════"
+    local tls_change=0
+    [[ -n "${TLS_CERT:-}" || -n "${TLS_KEY:-}" || -n "${TLS_MODE:-}" \
+       || -n "${PUBLIC_BASE:-}" ]] && tls_change=1
 
     # ---- 幂等: 已装过就只做检查 ----
     #
@@ -146,7 +226,7 @@ do_install() {
     #   所以**只要服务在跑且健康, 就绝不重装、不改端口、不碰数据**。
     if svc_installed; then
         local h; h=$(health_json)
-        if [[ -n "$h" && "$h" == *'"status"'* ]]; then
+        if [[ -n "$h" && "$h" == *'"status"'* ]] && (( tls_change == 0 )); then
             ok "已存在且运行正常 —— 直接复用, 未做任何改动"
             local p; p=$(current_port)
             printf '  端口: %s\n' "$p"
@@ -154,7 +234,11 @@ do_install() {
             dim "（内核侧只需读取 $ENV_FILE 里的 SHARE_PORT 即可接入）"
             return 0
         fi
-        warn "已安装但健康检查未通过 —— 将修复 (端口与数据保持不变)"
+        if (( tls_change == 1 )); then
+            warn "检测到 TLS/公开地址配置请求 —— 将更新 env 并重启（端口与数据保持不变）"
+        else
+            warn "已安装但健康检查未通过 —— 将修复 (端口与数据保持不变)"
+        fi
     fi
 
     # ---- 端口 ----
@@ -216,6 +300,30 @@ do_install() {
     ok "服务代码已就位 $INSTALL_DIR/share_service.py"
     dim "版本: $(grep -m1 '^VERSION' "$INSTALL_DIR/share_service.py" | cut -d'"' -f2)"
 
+    # ---- TLS（可选）----
+    # 修复/重装时默认继承已有 env 里的 TLS 配置，不能因为一次 repair 把 HTTPS 抹掉。
+    local old_tls_mode old_tls_cert old_tls_key old_public_base
+    old_tls_mode="$(env_val "$ENV_FILE" SHARE_TLS_MODE)"
+    old_tls_cert="$(env_val "$ENV_FILE" SHARE_TLS_CERT)"
+    old_tls_key="$(env_val "$ENV_FILE" SHARE_TLS_KEY)"
+    old_public_base="$(env_val "$ENV_FILE" SHARE_PUBLIC_BASE)"
+    local tls_mode="${TLS_MODE:-${old_tls_mode:-auto}}"
+    local tls_cert="${TLS_CERT:-$old_tls_cert}"
+    local tls_key="${TLS_KEY:-$old_tls_key}"
+    local public_base="${PUBLIC_BASE:-$old_public_base}"
+    case "$tls_mode" in
+        auto|off|require) ;;
+        *) err "SHARE_TLS_MODE 只接受 auto|off|require（收到: $tls_mode）"; return 1 ;;
+    esac
+    if [[ -n "$tls_cert" || -n "$tls_key" ]]; then
+        if [[ "$tls_mode" != "off" ]]; then
+            validate_share_tls_pair "$tls_cert" "$tls_key" || return 1
+        fi
+    elif [[ "$tls_mode" == "require" ]]; then
+        err "SHARE_TLS_MODE=require 但未配置 SHARE_TLS_CERT/SHARE_TLS_KEY"
+        return 1
+    fi
+
     # ---- env ----
     cat > "$ENV_FILE" <<EOF
 # proxy-share-service 配置 (由 install.sh 维护)
@@ -226,7 +334,17 @@ SHARE_ADMIN_TOKEN_FILE=$TOKEN_FILE
 SHARE_PORT_FILE=$PORT_FILE
 SHARE_ADMIN_LOOPBACK_ONLY=1
 SHARE_BIND=::
-SHARE_PUBLIC_BASE=
+SHARE_PUBLIC_BASE=$public_base
+
+# 可选原生 TLS（默认 auto：配了 cert+key 就启用；升级/修复会保留已有值）
+# 注意: 内核 share_client 当前走 http://127.0.0.1:<port>；推荐优先用 Nginx
+# 在 443 终止 TLS 并反代到本服务的 HTTP 回环端口，避免破坏内核管理调用。
+SHARE_TLS_MODE=$tls_mode
+SHARE_TLS_CERT=$tls_cert
+SHARE_TLS_KEY=$tls_key
+SHARE_TRUST_PROXY=0
+SHARE_TRUSTED_PROXIES=127.0.0.1,::1
+SHARE_HSTS_MAX_AGE=15552000
 
 # 文件分享 (type=file) 的单条内容上限。node/config 固定 4 MiB。
 # content 是 JSON 里的一整块, 读一次要整块进内存, 所以别给小内存机器开太大。
@@ -238,6 +356,12 @@ SHARE_CLEAN_INTERVAL=300
 SHARE_CLEAN_GRACE=0
 EOF
     chmod 600 "$ENV_FILE"
+    if [[ "$tls_mode" == "off" || -z "$tls_cert" ]]; then
+        warn "当前 SHARE_BIND=:: 对外监听且未启用 TLS：/share/<token> 为明文 HTTP"
+        dim "  推荐用 Nginx 在 443 终止 TLS 反代到 127.0.0.1:$port，并保留旧 http 链接迁移期"
+    else
+        ok "TLS 已启用（https；请确认内核/客户端使用 https 或走反代）"
+    fi
 
     # ---- systemd ----
     cat > "$UNIT" <<EOF
@@ -376,10 +500,29 @@ do_uninstall() {
 
 # ---------------------------------------------------------------- 入口
 need_root
-case "${1:-}" in
-    --check)   do_check ;;
-    upgrade)   do_upgrade ;;
-    uninstall) shift; do_uninstall "$@" ;;
-    "")        do_install ;;
-    *)         err "未知参数: $1"; exit 2 ;;
+ACTION="install"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check)        ACTION="check"; shift ;;
+        upgrade)        ACTION="upgrade"; shift ;;
+        uninstall)      ACTION="uninstall"; shift ;;
+        --force|--purge) UNINSTALL_ARGS+=("$1"); shift ;;
+        --tls-existing) shift ;;
+        --cert)         TLS_CERT="${2:-}"; [[ -n "${2:-}" ]] || { err "--cert 需要路径"; exit 2; }; shift 2 ;;
+        --key)          TLS_KEY="${2:-}"; [[ -n "${2:-}" ]] || { err "--key 需要路径"; exit 2; }; shift 2 ;;
+        --tls-mode)     TLS_MODE="${2:-}"; [[ -n "${2:-}" ]] || { err "--tls-mode 需要 auto|off|require"; exit 2; }; shift 2 ;;
+        --tls-off)      TLS_MODE="off"; shift ;;
+        --public-base)  PUBLIC_BASE="${2:-}"; [[ -n "${2:-}" ]] || { err "--public-base 需要 URL"; exit 2; }; shift 2 ;;
+        -h|--help)
+            sed -n '6,28p' "$0"; exit 0 ;;
+        "")             shift ;;
+        *)              err "未知参数: $1"; exit 2 ;;
+    esac
+done
+
+case "$ACTION" in
+    check)      do_check ;;
+    upgrade)    do_upgrade ;;
+    uninstall)  do_uninstall "${UNINSTALL_ARGS[@]}" ;;
+    install)    do_install ;;
 esac

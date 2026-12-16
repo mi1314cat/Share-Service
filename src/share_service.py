@@ -60,13 +60,15 @@ import re
 import secrets
 import socket
 import socketserver
+import ssl
+import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 API_VERSION = 1
 
 # ---- 配置 (全部来自环境变量; 安装器写 /etc/proxy-share-service/env) ----
@@ -75,6 +77,18 @@ PORT = int(os.environ.get("SHARE_PORT", "9443"))
 # 对外可达地址, 只用于拼分享 URL 给调用方看。留空则健康检查里返回相对路径。
 PUBLIC_BASE = os.environ.get("SHARE_PUBLIC_BASE", "").rstrip("/")
 BIND_ADDR = os.environ.get("SHARE_BIND", "::")     # 默认双栈
+# 可选原生 TLS：auto = 配了证书+私钥就启用；off = 显式关闭；require = 必须有 TLS
+TLS_MODE = (os.environ.get("SHARE_TLS_MODE", "auto").strip().lower() or "auto")
+TLS_CERT = os.environ.get("SHARE_TLS_CERT", "").strip()
+TLS_KEY = os.environ.get("SHARE_TLS_KEY", "").strip()
+# 反代信任边界：只有来源在 TRUSTED_PROXIES 且显式开启时才信 X-Forwarded-Proto
+TRUST_PROXY = os.environ.get("SHARE_TRUST_PROXY", "0").strip().lower() in (
+    "1", "true", "yes", "on")
+TRUSTED_PROXIES = {
+    p.strip() for p in os.environ.get(
+        "SHARE_TRUSTED_PROXIES", "127.0.0.1,::1").split(",") if p.strip()
+}
+HSTS_MAX_AGE = int(os.environ.get("SHARE_HSTS_MAX_AGE", "15552000") or "0")
 ADMIN_TOKEN_FILE = os.environ.get("SHARE_ADMIN_TOKEN_FILE",
                                   "/etc/proxy-share-service/admin.token")
 PORT_FILE = os.environ.get("SHARE_PORT_FILE", "/run/proxy-share-service/port")
@@ -113,6 +127,97 @@ MAX_BODY = MAX_FILE_CONTENT * 2 + 65536
 # node/config 是内核的配置; file 是**通用文件分享** —— 不属于任何内核,
 # 只是借这套 token/TTL/次数 的机制把文件发出去。
 VALID_TYPES = ("node", "config", "file")
+VALID_TLS_MODES = ("auto", "off", "require")
+
+
+def tls_enabled() -> bool:
+    """原生 TLS 是否生效（模式非 off 且证书与私钥都配置）。"""
+    return TLS_MODE != "off" and bool(TLS_CERT and TLS_KEY)
+
+
+def _is_loopback_bind(host: str) -> bool:
+    h = (host or "").strip().strip("[]").lower()
+    if not h:
+        return False
+    return h in ("localhost", "::1") or h.startswith("127.") \
+        or h.startswith("::ffff:127.")
+
+
+def _cert_validity_error(cert_path: str) -> str:
+    """用 openssl 读 notBefore/notAfter（只返回错误描述，不含 PEM）。"""
+    try:
+        p = subprocess.run(
+            ["openssl", "x509", "-in", cert_path, "-noout", "-dates"],
+            capture_output=True, timeout=8)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return ""
+    if p.returncode != 0:
+        return "certificate is not parseable"
+    text = (p.stdout or b"").decode("utf-8", "replace")
+    vals = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip()
+    now = time.time()
+    try:
+        nb = ssl.cert_time_to_seconds(vals.get("notBefore", ""))
+        na = ssl.cert_time_to_seconds(vals.get("notAfter", ""))
+    except (ValueError, KeyError):
+        return "certificate validity dates are unreadable"
+    if na <= now:
+        return "certificate is expired"
+    if nb > now + 300:
+        return "certificate is not valid yet (notBefore in the future)"
+    return ""
+
+
+def build_tls_context(cert: str | None = None, key: str | None = None):
+    """校验并构造 TLS 上下文；失败抛 ValueError（不落到明文 HTTP）。"""
+    cert = (TLS_CERT if cert is None else cert).strip()
+    key = (TLS_KEY if key is None else key).strip()
+    if not cert or not key:
+        raise ValueError("TLS requires both SHARE_TLS_CERT and SHARE_TLS_KEY")
+    for path, label, marker in ((cert, "certificate", b"BEGIN CERTIFICATE"),
+                                (key, "private key", b"PRIVATE KEY")):
+        if not os.path.isfile(path):
+            raise ValueError(f"TLS {label} not found: {path}")
+        try:
+            with open(path, "rb") as fh:
+                if marker not in fh.read(8192):
+                    raise ValueError(f"TLS {label} is not PEM: {path}")
+        except OSError as e:
+            raise ValueError(f"TLS {label} unreadable: {path} ({e.strerror or e})")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ctx.load_cert_chain(cert, key)
+    except (ssl.SSLError, OSError) as e:
+        raise ValueError(f"TLS certificate/key invalid or mismatched: {e}")
+    reason = _cert_validity_error(cert)
+    if reason:
+        raise ValueError(f"TLS {reason}")
+    return ctx
+
+
+def resolve_tls_context(mode: str | None = None, cert: str | None = None,
+                        key: str | None = None):
+    """Resolve TLS mode into an SSLContext (None = HTTP) or raise ValueError."""
+    mode = (TLS_MODE if mode is None else mode or "").strip().lower() or "auto"
+    if mode not in VALID_TLS_MODES:
+        raise ValueError("invalid SHARE_TLS_MODE=%r (allowed: %s)"
+                         % (mode, "/".join(VALID_TLS_MODES)))
+    cert = (TLS_CERT if cert is None else cert or "").strip()
+    key = (TLS_KEY if key is None else key or "").strip()
+    if mode == "off":
+        return None
+    if bool(cert) != bool(key):
+        raise ValueError("SHARE_TLS_CERT and SHARE_TLS_KEY must be configured together")
+    if not cert:
+        if mode == "require":
+            raise ValueError("SHARE_TLS_MODE=require but SHARE_TLS_CERT/KEY is empty")
+        return None
+    return build_tls_context(cert, key)
 
 
 def _clean_filename(name) -> str:
@@ -183,6 +288,26 @@ _SECRET_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{32}(?![0-9a-fA-F])")
 
 def _redact_secrets(text) -> str:
     return _SECRET_TOKEN_RE.sub(lambda m: m.group(0)[:6] + "..", str(text))
+
+
+def _handler_is_https(handler) -> bool:
+    """浏览器可见的 scheme；只信真实 TLS 连接或显式受信反代头。"""
+    try:
+        if isinstance(getattr(handler, "connection", None), ssl.SSLSocket):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    if not TRUST_PROXY:
+        return False
+    peer = ""
+    try:
+        peer = handler.client_address[0] if handler.client_address else ""
+    except Exception:  # noqa: BLE001
+        return False
+    if peer not in TRUSTED_PROXIES:
+        return False
+    proto = (handler.headers.get("X-Forwarded-Proto") or "").split(",")[0]
+    return proto.strip().lower() == "https"
 
 
 def load_admin_token() -> str:
@@ -460,6 +585,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        if HSTS_MAX_AGE > 0 and _handler_is_https(self):
+            self.send_header("Strict-Transport-Security",
+                             "max-age=%d" % HSTS_MAX_AGE)
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
@@ -474,6 +605,9 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_address[0] if self.client_address else ""
         return ip in ("127.0.0.1", "::1") or ip.startswith("127.") \
             or ip.startswith("::ffff:127.")
+
+    def _is_https(self) -> bool:
+        return _handler_is_https(self)
 
     def _admin_ok(self) -> bool:
         """管理 API 的两道门: 来源必须是回环 + Bearer 必须对。"""
@@ -542,6 +676,10 @@ class Handler(BaseHTTPRequestHandler):
             "version": VERSION,
             "api_version": API_VERSION,
             "port": PORT,
+            "scheme": "https" if tls_enabled() else "http",
+            "tls": tls_enabled(),
+            "tls_mode": TLS_MODE,
+            "public_base": PUBLIC_BASE,
             "types": list(VALID_TYPES),
             "max_content_bytes": MAX_CONTENT,
             "max_file_bytes": MAX_FILE_CONTENT,
@@ -925,7 +1063,28 @@ class Handler(BaseHTTPRequestHandler):
 # =============================================================
 # 监听 —— 含端口回避
 # =============================================================
-class Srv6(socketserver.ThreadingTCPServer):
+class _TLSMixin:
+    """在工作线程里完成 TLS 握手，避免慢握手卡住 accept 循环。"""
+    ssl_ctx = None
+    handshake_timeout = 10.0
+
+    def process_request_thread(self, request, client_address):
+        if self.ssl_ctx is not None:
+            try:
+                request.settimeout(self.handshake_timeout)
+                request = self.ssl_ctx.wrap_socket(request, server_side=True)
+                # 恢复阻塞语义：握手超时只用于握手阶段，不改变原有请求超时行为。
+                request.settimeout(None)
+            except (ssl.SSLError, OSError, TimeoutError):
+                try:
+                    request.close()
+                except OSError:
+                    pass
+                return
+        super().process_request_thread(request, client_address)
+
+
+class Srv6(_TLSMixin, socketserver.ThreadingTCPServer):
     address_family = socket.AF_INET6
     allow_reuse_address = True
     daemon_threads = True
@@ -938,18 +1097,20 @@ class Srv6(socketserver.ThreadingTCPServer):
         super().server_bind()
 
 
-class Srv4(socketserver.ThreadingTCPServer):
+class Srv4(_TLSMixin, socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
 
-def try_bind(port: int):
+def try_bind(port: int, ssl_ctx=None):
     """尝试绑定。返回 (server, family) 或 (None, None)。"""
     for cls, addr in ((Srv6, "::"), (Srv4, "0.0.0.0")):
         if BIND_ADDR not in ("::", "0.0.0.0") and addr != BIND_ADDR:
             continue
         try:
-            return cls((addr, port), Handler), cls.address_family
+            srv = cls((addr, port), Handler)
+            srv.ssl_ctx = ssl_ctx
+            return srv, cls.address_family
         except OSError:
             continue
     return None, None
@@ -965,10 +1126,12 @@ def write_port_file(port: int) -> None:
 
 
 def main() -> int:
-    global PORT
+    global PORT, TLS_CERT, TLS_KEY
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--data-dir", default=DATA_DIR)
+    ap.add_argument("--tls-cert", default="", help="可选：TLS 证书路径（覆盖 SHARE_TLS_CERT）")
+    ap.add_argument("--tls-key", default="", help="可选：TLS 私钥路径（覆盖 SHARE_TLS_KEY）")
     ap.add_argument("--print-port", action="store_true",
                     help="只做端口探测并打印可用端口, 不启动服务")
     ap.add_argument("--cleanup", action="store_true",
@@ -976,20 +1139,35 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true",
                     help="配合 --cleanup: 只报告会删哪些, 不真删")
     args = ap.parse_args()
+    if args.tls_cert:
+        TLS_CERT = args.tls_cert
+    if args.tls_key:
+        TLS_KEY = args.tls_key
 
     if args.cleanup:
         n = cleanup_once(dry=args.dry_run)
         print(n)
         return 0
 
+    mode = (TLS_MODE or "auto").strip().lower() or "auto"
+    cert = args.tls_cert or TLS_CERT
+    key = args.tls_key or TLS_KEY
+    if mode == "off" and (cert or key):
+        log("警告: SHARE_TLS_MODE=off，忽略已配置的 TLS 证书/私钥（HTTP 回退）")
+    try:
+        ssl_ctx = resolve_tls_context(mode, cert, key)
+    except ValueError as e:
+        log("TLS 配置错误: %s" % e)
+        return 1
+
     if args.print_port:
-        srv, _ = try_bind(args.port)
+        srv, _ = try_bind(args.port, None)
         if srv:
             srv.server_close()
             print(args.port)
             return 0
         for p in range(args.port + 1, args.port + PORT_SCAN_RANGE + 1):
-            srv, _ = try_bind(p)
+            srv, _ = try_bind(p, None)
             if srv:
                 srv.server_close()
                 print(p)
@@ -1004,14 +1182,19 @@ def main() -> int:
     # 旧安装的数据目录是 0755, 启动时幂等收紧到 0700 (记录文件本来 0600).
     harden_data_dirs()
 
-    srv, fam = try_bind(PORT)
+    if ssl_ctx is None and not _is_loopback_bind(BIND_ADDR):
+        log("警告: 监听非回环地址 %s 但未启用 TLS；订阅/分享 token 会明文传输。"
+            "请绑定 127.0.0.1 并由 HTTPS 反代终止，或配置 "
+            "SHARE_TLS_CERT/SHARE_TLS_KEY" % BIND_ADDR)
+
+    srv, fam = try_bind(PORT, ssl_ctx)
     if srv is None:
         # ★ 端口回避: 首选端口被占时向后找一个空闲的。
         #   找**连续**的空闲端口而不是随机, 这样日志里能给出可预期的范围;
         #   实际端口写进 PORT_FILE, 内核侧据此发现, 不必靠猜。
         log("首选端口 %d 被占用, 开始端口回避" % PORT)
         for p in range(PORT + 1, PORT + PORT_SCAN_RANGE + 1):
-            srv, fam = try_bind(p)
+            srv, fam = try_bind(p, ssl_ctx)
             if srv:
                 log("端口回避: %d -> %d" % (PORT, p))
                 PORT = p
@@ -1022,8 +1205,9 @@ def main() -> int:
 
     write_port_file(PORT)
     start_cleaner()
-    log("已启动 端口 %d (%s)  数据目录 %s" %
-        (PORT, "双栈 IPv4+IPv6" if fam == socket.AF_INET6 else "仅 IPv4", DATA_DIR))
+    log("已启动 %s://%s:%d (%s)  数据目录 %s" %
+        ("https" if ssl_ctx is not None else "http", BIND_ADDR, PORT,
+         "双栈 IPv4+IPv6" if fam == socket.AF_INET6 else "仅 IPv4", DATA_DIR))
     if not load_admin_token():
         log("警告: 未配置管理密钥 (%s) —— 管理 API 将拒绝一切请求"
             % ADMIN_TOKEN_FILE)
