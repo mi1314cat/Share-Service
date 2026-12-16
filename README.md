@@ -192,12 +192,18 @@ GET  /api/v1/health      健康 + API 版本 + 各 provider 计数 + 各类上�
 管理（`Authorization: Bearer <admin.token>`，且默认只接受回环来源）：
 
 ```
-POST   /api/v1/shares               创建
-GET    /api/v1/shares?provider=…    列表（必须带 provider）
-GET    /api/v1/shares/<token>?provider=…   单条元数据
-PUT    /api/v1/shares/<token>       更新 content / meta / enabled / ttl
+POST   /api/v1/shares                   创建
+GET    /api/v1/shares?provider=…        列表（必须带 provider）
+GET    /api/v1/shares/<token>?provider=…   单条元数据（不含 content）
+PUT    /api/v1/shares/<token>           更新 content / meta / enabled / ttl / expires_at
 DELETE /api/v1/shares/<token>?provider=…   删除（必须带 provider）
+POST   /api/v1/shares/<token>/rotate?provider=…  原子换 token（保留 content/meta/有效期/次数）
 ```
+
+数据目录（默认 `/var/lib/proxy-share-service`）与 `shares/<provider>/` 在安装/启动时
+幂等收紧为 `0700`，记录文件 `0600`；日志里 32hex token 统一脱敏为前 6 位 + `..`。
+`rotate` 在锁内新建同内容的新 token 并删除旧记录，旧链接立即 404，`content_sha256` /
+`expires_at` / `max_uses` / `used_count` / `meta` 不变。
 
 创建：
 

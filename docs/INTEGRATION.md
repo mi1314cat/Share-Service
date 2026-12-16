@@ -141,8 +141,9 @@ python3 share_client.py health
 | POST | `/api/v1/shares` | 创建 |
 | GET | `/api/v1/shares?provider=…[&type=…]` | 列表（**必须带 provider**）|
 | GET | `/api/v1/shares/<token>?provider=…` | 单条元数据（不含 content，带 `content_sha256`）|
-| PUT | `/api/v1/shares/<token>` | 更新 `content` / `meta` / `enabled` / `ttl` |
+| PUT | `/api/v1/shares/<token>` | 更新 `content` / `meta` / `enabled` / `ttl` / `expires_at` |
 | DELETE | `/api/v1/shares/<token>?provider=…` | 删除 |
+| POST | `/api/v1/shares/<token>/rotate?provider=…` | 原子换 token（保留 content/meta/有效期/次数，旧 token 立即 404）|
 
 创建请求体：
 

@@ -185,8 +185,17 @@ do_install() {
     fi
 
     # ---- 目录与密钥 ----
-    mkdir -p "$ETC" "$DATA_DIR" "$INSTALL_DIR" /run/$SERVICE
-    chmod 700 "$ETC"
+    mkdir -p "$ETC" "$DATA_DIR" "$DATA_DIR/shares" "$INSTALL_DIR" /run/$SERVICE
+    # 分享记录的文件名就是 <token>.json —— token 是公开 /share 的凭据,
+    # 数据目录必须 root 私有 (0700); 记录文件由服务以 0600 写入.
+    chmod 700 "$ETC" "$DATA_DIR" "$DATA_DIR/shares" 2>/dev/null || true
+    if [[ -d "$DATA_DIR/shares" ]]; then
+        for pdir in "$DATA_DIR"/shares/*/; do
+            [[ -d "$pdir" ]] || continue
+            chmod 700 "$pdir" 2>/dev/null || true
+        done
+    fi
+    [[ -f "$DATA_DIR/.share.lock" ]] && chmod 600 "$DATA_DIR/.share.lock" 2>/dev/null || true
 
     if [[ ! -f "$TOKEN_FILE" ]]; then
         # 32 字节 hex, 权限 0600。管理 API 与公开访问靠它分离。

@@ -26,12 +26,13 @@ share_service.py — 公共分享服务 (proxy-share-service)
         HEAD /share/<token>        200 预检, **不消耗额度**
         GET  /api/v1/health        健康 + 版本 + 各 provider 计数
 
-    管理 (需 Bearer 认证, 且默认只接受回环来源):
-        POST   /api/v1/shares              创建
-        GET    /api/v1/shares              列表 (必须带 provider)
-        GET    /api/v1/shares/<token>      单条元数据 (必须带 provider)
-        PUT    /api/v1/shares/<token>      更新 content / meta
-        DELETE /api/v1/shares/<token>      删除 (必须带 provider)
+   管理 (需 Bearer 认证, 且默认只接受回环来源):
+        POST   /api/v1/shares                    创建
+        GET    /api/v1/shares                    列表 (必须带 provider)
+        GET    /api/v1/shares/<token>            单条元数据 (必须带 provider)
+        PUT    /api/v1/shares/<token>            更新 content / meta
+        DELETE /api/v1/shares/<token>            删除 (必须带 provider)
+        POST   /api/v1/shares/<token>/rotate     原子换 token (必须带 provider)
 
 关键不变量 (照搬自 M 项目已验证的实现, 都是踩过坑的):
     * **先扣次数, 再发 body** —— 客户端拿到 200 就一定拿到完整 body;
@@ -65,7 +66,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 API_VERSION = 1
 
 # ---- 配置 (全部来自环境变量; 安装器写 /etc/proxy-share-service/env) ----
@@ -170,8 +171,18 @@ def content_hash(rec: dict) -> str:
 
 
 def log(msg: str) -> None:
-    sys.stderr.write("[share-service] %s\n" % msg)
+    # ★ 日志里绝不出现完整 token: 32hex token 只保留前 6 位 + ".."。
+    #   `/share/<token>` 请求行、created/deleted 日志、异常文本都可能带 token;
+    #   在唯一出口统一脱敏, 避免以后新增日志时漏掉。
+    sys.stderr.write("[share-service] %s\n" % _redact_secrets(msg))
     sys.stderr.flush()
+
+
+_SECRET_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{32}(?![0-9a-fA-F])")
+
+
+def _redact_secrets(text) -> str:
+    return _SECRET_TOKEN_RE.sub(lambda m: m.group(0)[:6] + "..", str(text))
 
 
 def load_admin_token() -> str:
@@ -193,11 +204,19 @@ LOCK = os.path.join(DATA_DIR, ".share.lock")
 _THREAD_LOCK = threading.Lock()
 
 
+def _chmod_best_effort(path: str, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 @contextlib.contextmanager
 def share_lock():
     os.makedirs(DATA_DIR, exist_ok=True)
     with _THREAD_LOCK:
         fd = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+        _chmod_best_effort(LOCK, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
@@ -226,7 +245,12 @@ def load_record(provider: str, token: str):
 
 def save_record(rec: dict) -> None:
     d = provider_dir(rec["provider"])
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(SHARES, exist_ok=True, mode=0o700)
+    os.makedirs(d, exist_ok=True, mode=0o700)
+    # 数据目录是 root 私有: 记录文件 0600, 目录 0700 —— 本地用户不能枚举
+    # token 文件名 (它们就是 /share/<token> 的公开凭据)。
+    _chmod_best_effort(SHARES, 0o700)
+    _chmod_best_effort(d, 0o700)
     path = record_path(rec["provider"], rec["token"])
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -250,6 +274,23 @@ def iter_providers():
                 yield name
     except FileNotFoundError:
         return
+
+
+def harden_data_dirs() -> None:
+    """收紧数据目录权限 (幂等; 启动/升级时调用)。
+
+    旧安装的 DATA_DIR/SHARES/provider 目录是默认 umask 下的 0755, 任何本地
+    用户都能列出 `<token>.json` 文件名。记录文件本身一直是 0600, 但文件名
+    就是分享凭据, 目录必须一起收紧到 0700。
+    """
+    os.makedirs(DATA_DIR, exist_ok=True, mode=0o700)
+    os.makedirs(SHARES, exist_ok=True, mode=0o700)
+    _chmod_best_effort(DATA_DIR, 0o700)
+    _chmod_best_effort(SHARES, 0o700)
+    for provider in iter_providers():
+        _chmod_best_effort(provider_dir(provider), 0o700)
+    if os.path.exists(LOCK):
+        _chmod_best_effort(LOCK, 0o600)
 
 
 def list_records(provider: str, rtype: str = "") -> list:
@@ -657,6 +698,11 @@ class Handler(BaseHTTPRequestHandler):
         }
         with share_lock():
             save_record(rec)
+        if ttl == 0 and max_uses == 0:
+            # 服务层仍允许显式创建永久/不限次分享 (历史链接与订阅场景),
+            # 但必须留痕, 不能"静默造永久"。
+            log("warning: permanent/unlimited share created provider=%s type=%s token=%s"
+                % (provider, rtype, rec["token"]))
         log("created provider=%s type=%s token=%s ttl=%s max_uses=%s"
             % (provider, rtype, rec["token"], ttl, max_uses))
         self._json(201, public_view(rec, now))
@@ -745,8 +791,72 @@ class Handler(BaseHTTPRequestHandler):
             if "ttl" in data:
                 ttl = max(0, int(data["ttl"]))
                 rec["expires_at"] = (int(time.time()) + ttl) if ttl else 0
+            # 绝对到期时间 (迁移 / 内核「改有效期」用): 与 ttl 相对秒不同,
+            # 可以直接表达一个已过期的时间点。原来是静默忽略这个字段 ——
+            # 内核 xray 的改有效期接口因此看起来成功、实际没改。
+            if "expires_at" in data:
+                try:
+                    exp = int(data["expires_at"])
+                except (TypeError, ValueError):
+                    return self._json(400, {"error": "expires_at must be an integer"})
+                if exp < 0:
+                    return self._json(400, {"error": "expires_at must be >= 0"})
+                rec["expires_at"] = exp
             save_record(rec)
         self._json(200, public_view(rec, int(time.time())))
+
+    # ---------- 管理: 原子换 token ----------
+    def _rotate(self, token: str):
+        """同一个记录原地换 token (原子, 在 share_lock 内完成)。
+
+        content / meta / type / content_type / content_encoding / filename /
+        created_at / expires_at / max_uses / used_count / last_used_at 全部
+        原样保留 —— 旧链接立即可用 404, 新 token 保持原来的 TTL 与次数口径。
+        之前"建新的 + 删旧的"三步配方既要求管理端先读到 content (单条 GET
+        不给 content), 又会在两次调用之间留下两个有效 token。
+        """
+        q = self._qs()
+        provider = q.get("provider", "").strip()
+        if not LABEL_RE.match(provider):
+            return self._json(400, {"error": "provider is required"})
+        with share_lock():
+            rec = load_record(provider, token)
+            if rec is None:
+                return self._json(404, {"error": "not found"})
+            new_token = secrets.token_hex(16)
+            for _ in range(8):
+                if not any(load_record(p, new_token) is not None
+                           for p in iter_providers()):
+                    break
+                new_token = secrets.token_hex(16)
+            else:
+                return self._json(500, {"error": "could not allocate a new token"})
+            new_rec = dict(rec)
+            new_rec["token"] = new_token
+            try:
+                save_record(new_rec)
+            except OSError as e:
+                return self._json(500, {"error": "rotate failed: %s" % e})
+            try:
+                deleted = delete_record(provider, token)
+            except OSError as e:
+                deleted = False
+                err = e
+            else:
+                err = None
+            if not deleted:
+                # 回滚新记录, 保持旧 token 仍有效 (不能出现两个都失效/两个都有效).
+                try:
+                    delete_record(provider, new_token)
+                except OSError:
+                    pass
+                detail = str(err) if err else "old token disappeared"
+                return self._json(500, {"error": "rotate failed: %s" % detail})
+        log("rotated provider=%s token=%s -> %s"
+            % (provider, token[:8] + "..", new_token[:8] + ".."))
+        body = public_view(new_rec, int(time.time()))
+        body["rotated_from"] = token
+        self._json(200, body)
 
     # ---------- 管理: 删除 ----------
     def _delete(self, token: str):
@@ -783,11 +893,17 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, b"not found\n")
 
     def do_POST(self):
-        if self.path.split("?", 1)[0] != "/api/v1/shares":
-            return self._send(404, b"not found\n")
-        if not self._admin_ok():
-            return self._json(401, {"error": "unauthorized"})
-        return self._create()
+        path = self.path.split("?", 1)[0]
+        if path == "/api/v1/shares":
+            if not self._admin_ok():
+                return self._json(401, {"error": "unauthorized"})
+            return self._create()
+        m = re.match(r"^/api/v1/shares/([^/]+)/rotate$", path)
+        if m:
+            if not self._admin_ok():
+                return self._json(401, {"error": "unauthorized"})
+            return self._rotate(m.group(1))
+        return self._send(404, b"not found\n")
 
     def do_PUT(self):
         m = re.match(r"^/api/v1/shares/([^/]+)$", self.path.split("?", 1)[0])
@@ -885,6 +1001,8 @@ def main() -> int:
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(SHARES, exist_ok=True)
     open(LOCK, "a").close()
+    # 旧安装的数据目录是 0755, 启动时幂等收紧到 0700 (记录文件本来 0600).
+    harden_data_dirs()
 
     srv, fam = try_bind(PORT)
     if srv is None:
