@@ -30,6 +30,8 @@
 #   PSS_TLS_CERT/PSS_TLS_KEY   可选 TLS 证书/私钥路径 (也可用 --cert/--key)
 #   PSS_TLS_MODE=auto|off|require  默认 auto: 配了 cert+key 就启用原生 TLS
 #   PSS_PUBLIC_BASE=URL  分享链接的对外前缀 (如 https://share.example.com)
+#   PSS_BIND=ADDR        监听地址，默认 ::（双栈）；反代场景可设 127.0.0.1
+#   PSS_TRUST_PROXY=1    只有部署在受信反代后才开启 X-Forwarded-Proto 信任
 # 注意: 内核 share_client 当前走 http://127.0.0.1:<port> 管理 API；启用原生
 #       TLS 前请先升级调用方，或优先用 Nginx 在 443 终止 TLS 并反代到 HTTP 回环。
 # =============================================================
@@ -49,6 +51,8 @@ TLS_MODE="${PSS_TLS_MODE:-}"
 TLS_CERT="${PSS_TLS_CERT:-}"
 TLS_KEY="${PSS_TLS_KEY:-}"
 PUBLIC_BASE="${PSS_PUBLIC_BASE:-}"
+BIND_ADDR="${PSS_BIND:-}"
+TRUST_PROXY="${PSS_TRUST_PROXY:-}"
 UNINSTALL_ARGS=()
 
 _c(){ [[ -t 1 ]] && printf '\033[%sm%s\033[0m\n' "$1" "$2" || printf '%s\n' "$2"; }
@@ -302,15 +306,27 @@ do_install() {
 
     # ---- TLS（可选）----
     # 修复/重装时默认继承已有 env 里的 TLS 配置，不能因为一次 repair 把 HTTPS 抹掉。
-    local old_tls_mode old_tls_cert old_tls_key old_public_base
+    local old_tls_mode old_tls_cert old_tls_key old_public_base old_bind old_trust
     old_tls_mode="$(env_val "$ENV_FILE" SHARE_TLS_MODE)"
     old_tls_cert="$(env_val "$ENV_FILE" SHARE_TLS_CERT)"
     old_tls_key="$(env_val "$ENV_FILE" SHARE_TLS_KEY)"
     old_public_base="$(env_val "$ENV_FILE" SHARE_PUBLIC_BASE)"
+    old_bind="$(env_val "$ENV_FILE" SHARE_BIND)"
+    old_trust="$(env_val "$ENV_FILE" SHARE_TRUST_PROXY)"
     local tls_mode="${TLS_MODE:-${old_tls_mode:-auto}}"
     local tls_cert="${TLS_CERT:-$old_tls_cert}"
     local tls_key="${TLS_KEY:-$old_tls_key}"
     local public_base="${PUBLIC_BASE:-$old_public_base}"
+    local bind_addr="${BIND_ADDR:-${old_bind:-::}}"
+    local trust_proxy="${TRUST_PROXY:-${old_trust:-0}}"
+    case "$bind_addr" in
+        ::|0.0.0.0|127.0.0.1|::1|*.*|*:*) ;;
+        *) err "SHARE_BIND 只接受 IPv4/IPv6 字面量（收到: $bind_addr）"; return 1 ;;
+    esac
+    case "$trust_proxy" in
+        0|1|true|false|yes|no|on|off) ;;
+        *) err "SHARE_TRUST_PROXY 只接受 0/1（收到: $trust_proxy）"; return 1 ;;
+    esac
     case "$tls_mode" in
         auto|off|require) ;;
         *) err "SHARE_TLS_MODE 只接受 auto|off|require（收到: $tls_mode）"; return 1 ;;
@@ -333,7 +349,7 @@ SHARE_DATA_DIR=$DATA_DIR
 SHARE_ADMIN_TOKEN_FILE=$TOKEN_FILE
 SHARE_PORT_FILE=$PORT_FILE
 SHARE_ADMIN_LOOPBACK_ONLY=1
-SHARE_BIND=::
+SHARE_BIND=$bind_addr
 SHARE_PUBLIC_BASE=$public_base
 
 # 可选原生 TLS（默认 auto：配了 cert+key 就启用；升级/修复会保留已有值）
@@ -342,7 +358,7 @@ SHARE_PUBLIC_BASE=$public_base
 SHARE_TLS_MODE=$tls_mode
 SHARE_TLS_CERT=$tls_cert
 SHARE_TLS_KEY=$tls_key
-SHARE_TRUST_PROXY=0
+SHARE_TRUST_PROXY=$trust_proxy
 SHARE_TRUSTED_PROXIES=127.0.0.1,::1
 SHARE_HSTS_MAX_AGE=15552000
 
@@ -357,8 +373,12 @@ SHARE_CLEAN_GRACE=0
 EOF
     chmod 600 "$ENV_FILE"
     if [[ "$tls_mode" == "off" || -z "$tls_cert" ]]; then
-        warn "当前 SHARE_BIND=:: 对外监听且未启用 TLS：/share/<token> 为明文 HTTP"
-        dim "  推荐用 Nginx 在 443 终止 TLS 反代到 127.0.0.1:$port，并保留旧 http 链接迁移期"
+        if [[ "$bind_addr" == "::" || "$bind_addr" == "0.0.0.0" ]]; then
+            warn "当前 SHARE_BIND=$bind_addr 对外监听且未启用 TLS：/share/<token> 为明文 HTTP"
+            dim "  推荐用 Nginx 在 443 终止 TLS 反代到 127.0.0.1:$port，并保留旧 http 链接迁移期"
+        else
+            dim "未启用 TLS；监听 $bind_addr:$port（建议由受信反代终止 TLS）"
+        fi
     else
         ok "TLS 已启用（https；请确认内核/客户端使用 https 或走反代）"
     fi
@@ -513,6 +533,9 @@ while [[ $# -gt 0 ]]; do
         --tls-mode)     TLS_MODE="${2:-}"; [[ -n "${2:-}" ]] || { err "--tls-mode 需要 auto|off|require"; exit 2; }; shift 2 ;;
         --tls-off)      TLS_MODE="off"; shift ;;
         --public-base)  PUBLIC_BASE="${2:-}"; [[ -n "${2:-}" ]] || { err "--public-base 需要 URL"; exit 2; }; shift 2 ;;
+        --bind)         BIND_ADDR="${2:-}"; [[ -n "${2:-}" ]] || { err "--bind 需要地址"; exit 2; }; shift 2 ;;
+        --trust-proxy)  TRUST_PROXY=1; shift ;;
+        --no-trust-proxy) TRUST_PROXY=0; shift ;;
         -h|--help)
             sed -n '6,28p' "$0"; exit 0 ;;
         "")             shift ;;

@@ -1104,9 +1104,15 @@ class Srv4(_TLSMixin, socketserver.ThreadingTCPServer):
 
 def try_bind(port: int, ssl_ctx=None):
     """尝试绑定。返回 (server, family) 或 (None, None)。"""
-    for cls, addr in ((Srv6, "::"), (Srv4, "0.0.0.0")):
-        if BIND_ADDR not in ("::", "0.0.0.0") and addr != BIND_ADDR:
-            continue
+    bind = (BIND_ADDR or "").strip()
+    if bind in ("", "::", "0.0.0.0"):
+        candidates = ((Srv6, "::"), (Srv4, "0.0.0.0"))
+    else:
+        # 允许显式回环/单地址（例如 SHARE_BIND=127.0.0.1 给 Nginx 反代）。
+        # 之前只遍历 :: / 0.0.0.0，127.0.0.1 会被全部跳过，导致反代方案不可用。
+        addr = bind[1:-1] if bind.startswith("[") and bind.endswith("]") else bind
+        candidates = ((Srv6, addr),) if ":" in addr else ((Srv4, addr),)
+    for cls, addr in candidates:
         try:
             srv = cls((addr, port), Handler)
             srv.ssl_ctx = ssl_ctx
