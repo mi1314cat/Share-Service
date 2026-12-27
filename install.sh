@@ -102,11 +102,35 @@ port_in_use_by() { # <port> -> 打印占用者 (尽力而为, 仅用于提示)
 svc_active(){ systemctl is-active --quiet "$SERVICE" 2>/dev/null; }
 svc_installed(){ [[ -f "$UNIT" ]]; }
 current_port(){
-    # env 文件里的端口优先; 运行时端口文件是实际绑定值 (端口回避后可能不同)
+    # 运行时端口文件优先 (实际绑定值, 端口回避后与 env 可能不同), 与 panel/client 一致
     local p=""
-    [[ -f "$ENV_FILE" ]] && p=$(sed -n 's/^SHARE_PORT=//p' "$ENV_FILE" | head -1)
-    [[ -z "$p" && -f "$PORT_FILE" ]] && p=$(head -1 "$PORT_FILE" 2>/dev/null)
+    [[ -f "$PORT_FILE" ]] && p=$(head -1 "$PORT_FILE" 2>/dev/null)
+    [[ -z "$p" && -f "$ENV_FILE" ]] && p=$(sed -n 's/^SHARE_PORT=//p' "$ENV_FILE" | head -1)
     printf '%s' "${p:-$PREFERRED_PORT}"
+}
+
+validate_public_base(){ # <url> 空=合法(未配置); https 或回环 http, 无 userinfo/query/fragment/空白
+    local b="$1"
+    [[ -z "$b" ]] && return 0
+    python3 - "$b" <<'PY'
+import sys, urllib.parse
+v = sys.argv[1]
+if any(c.isspace() or ord(c) < 0x20 for c in v): sys.exit(1)
+u = urllib.parse.urlsplit(v)
+if u.scheme not in ("http", "https") or not u.hostname: sys.exit(1)
+if u.username or u.password or u.query or u.fragment: sys.exit(1)
+try: _ = u.port
+except ValueError: sys.exit(1)
+if u.scheme == "http" and u.hostname not in ("127.0.0.1", "::1", "localhost"):
+    sys.exit(1)
+PY
+}
+
+validate_env_value(){ # <name> <value> env 文件无引号展开, 空白/换行即注入
+    case "$2" in
+        *[[:space:]]*) err "$1 含空白字符, 拒绝写入 env: $2"; return 1 ;;
+    esac
+    return 0
 }
 
 env_val(){ # <file> <key>
@@ -220,9 +244,21 @@ fetch_src() { # <目标目录>
 # ---------------------------------------------------------------- 安装
 do_install() {
     echo "════ 安装 $SERVICE ════"
-    local tls_change=0
-    [[ -n "${TLS_CERT:-}" || -n "${TLS_KEY:-}" || -n "${TLS_MODE:-}" \
-       || -n "${PUBLIC_BASE:-}" ]] && tls_change=1
+    # 显式请求的配置与现有 env 不同才算变更 (含 --bind/--trust-proxy,
+    # 以前单独改这两项会被幂等逻辑吞掉, 误以为已生效)
+    local tls_change=0 _k _req _old
+    for _pair in "SHARE_TLS_CERT:${TLS_CERT:-}" "SHARE_TLS_KEY:${TLS_KEY:-}" \
+                 "SHARE_TLS_MODE:${TLS_MODE:-}" "SHARE_PUBLIC_BASE:${PUBLIC_BASE:-}" \
+                 "SHARE_BIND:${BIND_ADDR:-}" "SHARE_TRUST_PROXY:${TRUST_PROXY:-}"; do
+        _k="${_pair%%:*}"; _req="${_pair#*:}"
+        [[ -z "$_req" ]] && continue
+        _old="$(env_val "$ENV_FILE" "$_k")"
+        [[ "$_req" != "$_old" ]] && tls_change=1
+    done
+    if [[ -n "${PUBLIC_BASE:-}" ]] && ! validate_public_base "$PUBLIC_BASE"; then
+        err "--public-base 不合法: $PUBLIC_BASE (应为 https://域名[/前缀], 回环测试可 http)"
+        return 1
+    fi
 
     # ---- 幂等: 已装过就只做检查 ----
     #
@@ -239,7 +275,7 @@ do_install() {
             return 0
         fi
         if (( tls_change == 1 )); then
-            warn "检测到 TLS/公开地址配置请求 —— 将更新 env 并重启（端口与数据保持不变）"
+            warn "检测到配置变更请求 (TLS/公开地址/绑定/反代信任) —— 将更新 env 并重启（端口与数据保持不变）"
         else
             warn "已安装但健康检查未通过 —— 将修复 (端口与数据保持不变)"
         fi
@@ -319,6 +355,20 @@ do_install() {
     local public_base="${PUBLIC_BASE:-$old_public_base}"
     local bind_addr="${BIND_ADDR:-${old_bind:-::}}"
     local trust_proxy="${TRUST_PROXY:-${old_trust:-0}}"
+    # 修复/重装保留自定义值, 不重置回默认
+    local old_max_file old_auto_clean old_clean_int old_clean_grace old_trusted old_hsts old_reject_fwd
+    old_max_file="$(env_val "$ENV_FILE" SHARE_MAX_FILE_MB)"; old_max_file="${old_max_file:-16}"
+    old_auto_clean="$(env_val "$ENV_FILE" SHARE_AUTO_CLEAN)"; old_auto_clean="${old_auto_clean:-1}"
+    old_clean_int="$(env_val "$ENV_FILE" SHARE_CLEAN_INTERVAL)"; old_clean_int="${old_clean_int:-300}"
+    old_clean_grace="$(env_val "$ENV_FILE" SHARE_CLEAN_GRACE)"; old_clean_grace="${old_clean_grace:-0}"
+    old_trusted="$(env_val "$ENV_FILE" SHARE_TRUSTED_PROXIES)"; old_trusted="${old_trusted:-127.0.0.1,::1}"
+    old_hsts="$(env_val "$ENV_FILE" SHARE_HSTS_MAX_AGE)"; old_hsts="${old_hsts:-15552000}"
+    old_reject_fwd="$(env_val "$ENV_FILE" SHARE_ADMIN_REJECT_FORWARDED)"; old_reject_fwd="${old_reject_fwd:-1}"
+    validate_public_base "$public_base" || { err "SHARE_PUBLIC_BASE 不合法: $public_base"; return 1; }
+    local _v
+    for _v in "$tls_cert" "$tls_key" "$public_base" "$bind_addr"; do
+        validate_env_value "env 值" "$_v" || return 1
+    done
     case "$bind_addr" in
         ::|0.0.0.0|127.0.0.1|::1|*.*|*:*) ;;
         *) err "SHARE_BIND 只接受 IPv4/IPv6 字面量（收到: $bind_addr）"; return 1 ;;
@@ -341,6 +391,10 @@ do_install() {
     fi
 
     # ---- env ----
+    local old_env_snapshot=""
+    if [[ -f "$ENV_FILE" ]]; then
+        old_env_snapshot=$(mktemp) && cp -f "$ENV_FILE" "$old_env_snapshot"
+    fi
     cat > "$ENV_FILE" <<EOF
 # proxy-share-service 配置 (由 install.sh 维护)
 # 内核侧接入时读这里的 SHARE_PORT —— 端口回避后的实际值就在这
@@ -359,19 +413,32 @@ SHARE_TLS_MODE=$tls_mode
 SHARE_TLS_CERT=$tls_cert
 SHARE_TLS_KEY=$tls_key
 SHARE_TRUST_PROXY=$trust_proxy
-SHARE_TRUSTED_PROXIES=127.0.0.1,::1
-SHARE_HSTS_MAX_AGE=15552000
+SHARE_TRUSTED_PROXIES=$old_trusted
+SHARE_HSTS_MAX_AGE=$old_hsts
+# 管理 API 拒绝带 Forwarded/X-Forwarded-* 头的请求 (防反代回环绕过), 默认开
+SHARE_ADMIN_REJECT_FORWARDED=$old_reject_fwd
 
 # 文件分享 (type=file) 的单条内容上限。node/config 固定 4 MiB。
 # content 是 JSON 里的一整块, 读一次要整块进内存, 所以别给小内存机器开太大。
-SHARE_MAX_FILE_MB=16
+SHARE_MAX_FILE_MB=$old_max_file
 
 # 自动清理: 用完 / 过期的记录会被删除 (已禁用的保留 —— 那是用户的记录)
-SHARE_AUTO_CLEAN=1
-SHARE_CLEAN_INTERVAL=300
-SHARE_CLEAN_GRACE=0
+SHARE_AUTO_CLEAN=$old_auto_clean
+SHARE_CLEAN_INTERVAL=$old_clean_int
+SHARE_CLEAN_GRACE=$old_clean_grace
 EOF
     chmod 600 "$ENV_FILE"
+    # 保留旧 env 里未知的 SHARE_* 自定义键 (不静默丢配置)
+    if [[ -n "${old_env_snapshot:-}" && -f "$old_env_snapshot" ]]; then
+        while IFS= read -r _line; do
+            case "$_line" in
+                SHARE_*=*)
+                    _k="${_line%%=*}"
+                    grep -q "^${_k}=" "$ENV_FILE" || printf '%s\n' "$_line" >> "$ENV_FILE" ;;
+            esac
+        done < "$old_env_snapshot"
+        rm -f "$old_env_snapshot"
+    fi
     if [[ "$tls_mode" == "off" || -z "$tls_cert" ]]; then
         if [[ "$bind_addr" == "::" || "$bind_addr" == "0.0.0.0" ]]; then
             warn "当前 SHARE_BIND=$bind_addr 对外监听且未启用 TLS：/share/<token> 为明文 HTTP"
@@ -399,6 +466,10 @@ RuntimeDirectory=$SERVICE
 ExecStart=/usr/bin/python3 $INSTALL_DIR/share_service.py
 Restart=on-failure
 RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -454,6 +525,9 @@ do_upgrade() {
         ok "已是最新 (版本 ${before:-?}), 未做任何改动"
         rm -rf "$tmp"; return 0
     fi
+    # 升级前留 .bak, 健康检查失败自动回滚旧版
+    [[ -f "$INSTALL_DIR/share_service.py" ]] && \
+        cp -f "$INSTALL_DIR/share_service.py" "$INSTALL_DIR/share_service.py.bak"
     # 原子替换: 先落到 .new 再 mv, 避免"正跑着被写了一半"的文件被下次启动读到
     install -m 755 "$tmp/share_service.py" "$INSTALL_DIR/share_service.py.new" || {
         err "写入失败"; rm -rf "$tmp"; return 1; }
@@ -467,7 +541,14 @@ do_upgrade() {
     if svc_active && [[ -n "$(health_json)" ]]; then
         ok "服务已重启并通过健康检查 (端口 $(current_port))"
     else
-        err "重启后健康检查未通过 —— 看 journalctl -u $SERVICE -n 30"
+        err "重启后健康检查未通过 —— 回滚旧版并重启"
+        if [[ -f "$INSTALL_DIR/share_service.py.bak" ]]; then
+            mv -f "$INSTALL_DIR/share_service.py.bak" "$INSTALL_DIR/share_service.py"
+            systemctl restart "$SERVICE" >/dev/null 2>&1
+            sleep 1
+            svc_active && [[ -n "$(health_json)" ]] && ok "已回滚到 ${before:-?} 并恢复健康" \
+                || err "回滚后仍不健康 —— 看 journalctl -u $SERVICE -n 30"
+        fi
         return 1
     fi
     return 0

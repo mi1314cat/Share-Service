@@ -35,7 +35,7 @@
 #   bash panel.sh show <token> --provider P [--json]
 #   bash panel.sh url <token>
 #   bash panel.sh create --provider P --file F [--type node|config]
-#                        [--tag T] [--ttl H | --expires-at EPOCH]
+#                        [--tag T] [--ttl HOURS | --expires-at EPOCH]  # --ttl 单位: 小时
 #                        [--max-uses N] [--token TOK]
 #   bash panel.sh set <token> --provider P [--file F]
 #                        [--enable|--disable] [--used-count N]
@@ -48,6 +48,8 @@
 #           二进制自动走 base64。默认 provider=file (不属于任何内核)。
 #   bash panel.sh fetch <token> [--out 路径]
 #        —— 把分享内容取回来; 不给 --out 就写 stdout。**走公开端点, 会消耗一次额度**。
+#   bash panel.sh backup [--out 路径]   # 备份数据+env+管理密钥 (0600, 含密钥)
+#   bash panel.sh restore <备份文件> --force
 #   bash panel.sh clean [--dry-run]
 #   bash panel.sh check | install | upgrade | start | stop | restart | logs [N]
 #   bash panel.sh uninstall [--force] [--purge]
@@ -120,6 +122,38 @@ svc_token() {
     return 1
 }
 
+# 对外公开 base (https 域名): PSS_PUBLIC_BASE > env 的 SHARE_PUBLIC_BASE。
+# 管理 API 恒走回环, 只有生成分享链接时用它; 未配置则回退 IP 链接并警告。
+svc_public_base() {
+    local b="${PSS_PUBLIC_BASE:-}"
+    if [[ -z "$b" && -f "$ENV_FILE" ]]; then
+        b=$(sed -n 's/^SHARE_PUBLIC_BASE=//p' "$ENV_FILE" | head -1)
+    fi
+    b="${b%/}"
+    if [[ -n "$b" ]] && ! python3 - "$b" <<'PY' 2>/dev/null
+import sys, urllib.parse
+u = urllib.parse.urlsplit(sys.argv[1])
+ok = u.scheme == "https" and u.hostname and not (u.username or u.query or u.fragment)
+ok = ok or (u.scheme == "http" and u.hostname in ("127.0.0.1", "::1", "localhost"))
+sys.exit(0 if ok else 1)
+PY
+    then
+        warn "SHARE_PUBLIC_BASE 不合法 ($b), 忽略 (应为 https://域名)"
+        b=""
+    fi
+    printf '%s' "$b"
+}
+
+public_url() { # <token> -> 对外分享链接
+    local tok="$1" base; base=$(svc_public_base)
+    if [[ -n "$base" ]]; then
+        printf '%s/share/%s\n' "$base" "$tok"
+    else
+        warn "未配置 SHARE_PUBLIC_BASE, 链接为直连 IP 明文地址; 挂域名后请设置 https 公开 base"
+        printf 'http://%s:%s/share/%s\n' "$(hostname -I 2>/dev/null | awk '{print $1}')" "$(svc_port)" "$tok"
+    fi
+}
+
 svc_active() { systemctl is-active --quiet "$SERVICE" 2>/dev/null; }
 svc_installed() { [[ -f "$UNIT" ]]; }
 
@@ -146,22 +180,50 @@ except Exception: print("")' 2>/dev/null)
     printf '%s' "$out"
 }
 
-api() { # api <METHOD> <path> [json-body]  —— 小 body 走命令行
-    local m="$1" path="$2" body="${3:-}" tok
-    tok=$(svc_token) || die_down "读不到管理密钥 ($TOKEN_FILE)"
-    local -a args=(-s --max-time 15 -X "$m" -H "Authorization: Bearer $tok")
-    [[ -n "$body" ]] && args+=(-H 'Content-Type: application/json' --data-binary "$body")
-    _api_exec "$path" "${args[@]}"
+_curl_cfg() { # 把 Authorization 写进 0600 临时 config, token 不进 argv (ps 可见)
+    local tok; tok=$(svc_token) || die_down "读不到管理密钥 ($TOKEN_FILE)"
+    local cfg; cfg=$(mktemp /tmp/.pss-curl.XXXXXX) || die_down "mktemp 失败"
+    chmod 600 "$cfg"
+    printf 'header = "Authorization: Bearer %s"\n' "$tok" > "$cfg"
+    printf '%s' "$cfg"
+}
+
+api() { # api <METHOD> <path> [json-body]  —— body 走临时文件, 不进 argv
+    local m="$1" path="$2" body="${3:-}"
+    local cfg; cfg=$(_curl_cfg)
+    local -a args=(-s --max-time 15 -X "$m" -K "$cfg")
+    local bf=""
+    if [[ -n "$body" ]]; then
+        bf=$(mktemp /tmp/.pss-body.XXXXXX); chmod 600 "$bf"
+        printf '%s' "$body" > "$bf"
+        args+=(-H 'Content-Type: application/json' --data-binary "@$bf")
+    fi
+    local out rc; out=$(_api_exec "$path" "${args[@]}"); rc=$?
+    rm -f "$cfg" ${bf:+"$bf"}
+    printf '%s' "$out"; return $rc
 }
 
 # 大 body (文件分享的 base64 可以到十几 MB) **必须**走文件。
 # 塞进 argv 会撞 ARG_MAX —— 报错还是 "Argument list too long" 这种
 # 跟业务毫无关系的错, 很难往这儿想。
 api_f() { # api_f <METHOD> <path> <body-file>
-    local m="$1" path="$2" bf="$3" tok
-    tok=$(svc_token) || die_down "读不到管理密钥 ($TOKEN_FILE)"
-    _api_exec "$path" -s --max-time 300 -X "$m" -H "Authorization: Bearer $tok" \
-        -H 'Content-Type: application/json' --data-binary "@$bf"
+    local m="$1" path="$2" bf="$3"
+    local cfg; cfg=$(_curl_cfg)
+    local out rc
+    out=$(_api_exec "$path" -s --max-time 300 -X "$m" -K "$cfg" \
+        -H 'Content-Type: application/json' --data-binary "@$bf"); rc=$?
+    rm -f "$cfg"
+    printf '%s' "$out"; return $rc
+}
+
+api_f_or_die() {
+    local out; out=$(api_f "$@")
+    local code; code=$(api_code)
+    case "$code" in
+        2*) printf '%s' "$out"; return 0 ;;
+        404) die_miss "记录不存在 (或 provider 不匹配)" ;;
+        *)   err "服务返回 HTTP ${code:-?}"; exit 1 ;;
+    esac
 }
 
 api_or_die() { # 4xx/5xx 直接按语义退出 (返回码由调用方透传)
@@ -388,7 +450,7 @@ cmd_show() {
 import sys, json, time
 r = json.load(sys.stdin)
 if isinstance(r, dict) and "share" in r: r = r["share"]
-for k in ("token","provider","type","enabled","state","max_uses","used_count",
+for k in ("token","provider","type","enabled","state","max_uses","used_count","remaining_uses","url",
           "created_at","expires_at","last_used_at","content_bytes","content_type","content_sha256"):
     v = r.get(k)
     if k.endswith("_at") and isinstance(v, int) and v:
@@ -400,7 +462,7 @@ print("%-15s: %s" % ("tag", (r.get("meta") or {}).get("tag","")))
 
 cmd_url() {
     local tok="${POS[0]:-}"; [[ -n "$tok" ]] || die_usage "用法: panel.sh url <token>"
-    printf 'http://%s:%s/share/%s\n' "$(hostname -I 2>/dev/null | awk '{print $1}')" "$(svc_port)" "$tok"
+    public_url "$tok"
 }
 
 cmd_create() {
@@ -408,7 +470,8 @@ cmd_create() {
     [[ -n "$FILE" ]] || die_usage "缺少 --file <内容文件> (内容是不透明字节, 服务不解析)"
     [[ -r "$FILE" ]] || die_usage "读不到内容文件: $FILE"
     health_ok || die_down "服务不可达"
-    python3 - "$PROVIDER" "$TYPE" "$TAG" "$TTL" "$MAXUSES" "$TOK" "$FILE" "$EXPIRES" <<'PY' > /tmp/.pss-create.$$.json
+    local bf; bf=$(mktemp /tmp/.pss-create.XXXXXX); chmod 600 "$bf"
+    python3 - "$PROVIDER" "$TYPE" "$TAG" "$TTL" "$MAXUSES" "$TOK" "$FILE" "$EXPIRES" <<'PY' > "$bf"
 import json, os, sys
 provider, typ, tag, ttl, maxu, tok, path, exp = sys.argv[1:9]
 body = {"provider": provider, "type": typ or "node"}
@@ -422,8 +485,7 @@ if exp != "": body["expires_at"] = int(exp)
 if maxu != "": body["max_uses"] = int(maxu)
 print(json.dumps(body, ensure_ascii=False))
 PY
-    local body; body=$(cat /tmp/.pss-create.$$.json); rm -f /tmp/.pss-create.$$.json
-    local out rc; out=$(api_or_die POST /api/v1/shares "$body"); rc=$?
+    local out rc; out=$(api_f_or_die POST /api/v1/shares "$bf"); rc=$?; rm -f "$bf"
     (( rc == 0 )) || exit "$rc"
     [[ -n "$out" ]] || { err "服务没有返回内容"; exit 1; }
     if (( WANT_JSON )); then printf '%s' "$out"; echo; return 0; fi
@@ -439,7 +501,8 @@ cmd_set() {
     need_provider
     local tok="${POS[0]:-}"; [[ -n "$tok" ]] || die_usage "用法: panel.sh set <token> --provider P [...]"
     health_ok || die_down "服务不可达"
-    python3 - "$PROVIDER" "$TOK" "$FILE" "$ENABLED" "$USEDCOUNT" "$MAXUSES" "$TTL" "$tok" "$EXPIRES" <<'PY' > /tmp/.pss-set.$$.json
+    local bf; bf=$(mktemp /tmp/.pss-set.XXXXXX); chmod 600 "$bf"
+    python3 - "$PROVIDER" "$TOK" "$FILE" "$ENABLED" "$USEDCOUNT" "$MAXUSES" "$TTL" "$tok" "$EXPIRES" <<'PY' > "$bf"
 import json, sys
 provider, _tokflag, path, enabled, used, maxu, ttl, token, exp = sys.argv[1:10]
 body = {"provider": provider}
@@ -451,8 +514,7 @@ if ttl != "": body["ttl"] = int(ttl) * 3600
 if exp != "": body["expires_at"] = int(exp)
 print(json.dumps(body, ensure_ascii=False))
 PY
-    local body; body=$(cat /tmp/.pss-set.$$.json); rm -f /tmp/.pss-set.$$.json
-    local out rc; out=$(api_or_die PUT "/api/v1/shares/$tok" "$body"); rc=$?
+    local out rc; out=$(api_f_or_die PUT "/api/v1/shares/$tok" "$bf"); rc=$?; rm -f "$bf"
     (( rc == 0 )) || exit "$rc"
     (( WANT_JSON )) && { printf '%s' "$out"; echo; return 0; }
     ok "已更新 $tok"
@@ -469,6 +531,52 @@ cmd_del() {
     [[ "$(api_code)" == "404" ]] || { err "删除未生效 (记录仍在)"; exit 1; }
     (( WANT_JSON )) && { printf '%s' "${out:-{\"deleted\":true}}"; echo; return 0; }
     ok "已删除 $tok"
+}
+
+cmd_backup() {
+    need_root
+    local out="${OUT:-}"
+    if [[ -z "$out" ]]; then
+        local dir="/var/backups/$SERVICE"
+        mkdir -p "$dir"; chmod 700 "$dir"
+        out="$dir/share-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+    fi
+    [[ -d "$DATA_DIR" ]] || die_down "数据目录不存在: $DATA_DIR"
+    local -a paths=("${DATA_DIR#/}")
+    [[ -f "$ENV_FILE" ]] && paths+=("${ENV_FILE#/}")
+    [[ -f "$TOKEN_FILE" ]] && paths+=("${TOKEN_FILE#/}")
+    [[ -f "$INSTALL_DIR/share_service.py" ]] && paths+=("${INSTALL_DIR#/}/share_service.py")
+    ( umask 077; tar -czf "$out" -C / "${paths[@]}" ) || { err "备份失败"; exit 1; }
+    chmod 600 "$out"
+    warn "备份含管理密钥与全部分享内容, 按密钥文件保管: $out"
+    printf '%s\n' "$out"
+}
+
+cmd_restore() {
+    need_root
+    local f="${POS[0]:-}"; [[ -n "$f" && -r "$f" ]] || die_usage "用法: panel.sh restore <备份文件> --force"
+    (( FORCE )) || die_usage "restore 会覆盖现有数据, 必须显式 --force"
+    # 只允许备份里出现本服务的路径, 防任意文件覆盖
+    python3 - "$f" <<'PY' || die_usage "备份文件包含不允许的路径, 拒绝恢复"
+import sys, tarfile
+allowed = ("var/lib/proxy-share-service", "etc/proxy-share-service",
+           "opt/proxy-share-service")
+with tarfile.open(sys.argv[1], "r:gz") as tf:
+    for m in tf.getmembers():
+        name = m.name.lstrip("./")
+        if name and not any(name == a or name.startswith(a + "/") for a in allowed):
+            print("bad path:", m.name, file=sys.stderr); sys.exit(1)
+        if m.issym() or m.islnk():
+            print("link not allowed:", m.name, file=sys.stderr); sys.exit(1)
+PY
+    systemctl stop "$SERVICE" 2>/dev/null || true
+    tar -xzf "$f" -C / || { err "恢复失败"; exit 1; }
+    chmod 700 "$DATA_DIR" "$ETC" 2>/dev/null || true
+    [[ -f "$TOKEN_FILE" ]] && chmod 600 "$TOKEN_FILE"
+    [[ -f "$ENV_FILE" ]] && chmod 600 "$ENV_FILE"
+    systemctl start "$SERVICE" 2>/dev/null || true
+    sleep 1
+    if health_ok; then ok "已恢复并通过健康检查"; else err "恢复后健康检查未通过, 看 journalctl -u $SERVICE"; exit 1; fi
 }
 
 cmd_clean() {
@@ -583,9 +691,12 @@ except Exception: print("")' 2>/dev/null)
     [[ -n "$tk" ]] || { err "服务没有返回 token"; exit 1; }
 
     if (( WANT_JSON )); then printf '%s\n' "$out"; return 0; fi
-    # stdout 只放 URL —— 调用方 `U=$(panel.sh file x.pdf)` 直接就能用
-    local host; host=$(hostname -I 2>/dev/null | awk '{print $1}')
-    printf 'http://%s:%s/share/%s\n' "$host" "$(svc_port)" "$tk"
+    # stdout 只放 URL —— 优先服务返回的 url (SHARE_PUBLIC_BASE), 否则本地拼
+    local svc_url
+    svc_url=$(printf '%s' "$out" | python3 -c 'import sys,json
+try: print(json.load(sys.stdin).get("url",""))
+except Exception: print("")' 2>/dev/null)
+    if [[ -n "$svc_url" ]]; then printf '%s\n' "$svc_url"; else public_url "$tk"; fi
 }
 
 cmd_fetch() { # 从分享链接取回内容 (走公开端点, **会消耗一次额度**)
@@ -699,6 +810,8 @@ case "$cmd" in
     file|share-file) parse_args "$@"; cmd_file ;;
     fetch|get) parse_args "$@"; cmd_fetch ;;
     clean)     parse_args "$@"; cmd_clean ;;
+    backup)    parse_args "$@"; cmd_backup ;;
+    restore)   parse_args "$@"; cmd_restore ;;
     logs)      parse_args "$@"; cmd_logs ;;
     check|install|upgrade|start|stop|restart|uninstall)
                parse_args "$@"; cmd_service "$cmd" ;;

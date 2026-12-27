@@ -31,7 +31,7 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/api/v1/shares" \
 返回：
 
 ```json
-{"token":"…32hex…","url":"http://host:9443/share/…","provider":"sing-box",
+{"token":"…32hex…","url":"https://share.example.com/share/…","url_path":"/share/…","provider":"sing-box",
  "created_at":…,"expires_at":…,"max_uses":5,"used_count":0,"state":"active"}
 ```
 
@@ -42,8 +42,10 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/api/v1/shares" \
 ## 二、五条接入规则
 
 **1. 只写自己的 `provider`。**
-列表与删除接口**强制**要求带 `provider`，所以你在结构上不可能看到或误删
-别人的分享。`provider` 只是一个标签，服务内部没有任何按它分支的逻辑。
+列表与删除接口**强制**要求带 `provider`，守规矩的调用方看不到也误删不了
+别人的分享。但这是**防误操作隔离，不是权限隔离**：全服务共用一把 admin
+token，持有者改 provider 参数即可读写他人记录（同一信任域）。`provider`
+只是一个标签，服务内部没有任何按它分支的逻辑。
 
 **2. `content` 必须是**你自己**生成好的。**
 服务不生成、不解析、不理解它的内容 —— 它只是一个字节容器。
@@ -164,9 +166,9 @@ python3 share_client.py health
 | 字段 | 必填 | 说明 |
 |---|---|---|
 | `provider` | ✅ | 你的标识（字母数字 `._-`，≤32 字符）。进**文件路径**，所以有形状校验 |
-| `type` | | `node` \| `config`，默认 `node`。纯标签，服务侧行为一致 |
-| `content` | ✅ | 你自己生成的内容，≤4 MiB。服务不解析 |
-| `content_type` | | 返回时的 Content-Type，默认 `text/yaml; charset=utf-8` |
+| `type` | | `node` \| `config` \| `file`，默认 `node`。纯标签；`file` 上限 `SHARE_MAX_FILE_MB`（默认 16 MiB，按解码后字节数），其余 4 MiB |
+| `content` | ✅ | 你自己生成的内容（上限见 type）。服务不解析 |
+| `content_type` | | 返回时的 Content-Type，默认 `text/yaml; charset=utf-8`；形状校验，含 CRLF 直接 400 |
 | `ttl` | | 秒；`0` = 永久 |
 | `max_uses` | | `0` = 不限 |
 | `meta` | | **不透明**元数据，只存不读。内核用它记自己的东西（比如"这条对应哪些节点"）|
@@ -246,3 +248,21 @@ journalctl -u proxy-share-service -n 50     # 日志（清理动作也会记在�
 | 管理 API 返回 400 `provider is required` | 忘了带 `provider` —— 这是有意的，不给"默认全部"的余地 |
 | 端口不是 9443 | 端口回避了。读 `/run/proxy-share-service/port` |
 | 内核面板看不到分享 | `provider` 传错了（每个内核只能看到自己的）|
+
+### 错误码 / 幂等 / 状态字段
+
+错误体统一 `{"error": "...", "code": "MACHINE_CODE"}`（可能带
+`field`/`fields`/`limit`/`allowed`）。常用 code：`PROVIDER_REQUIRED`、
+`INVALID_PROVIDER`、`INVALID_TYPE`、`UNKNOWN_FIELD`（未知字段 400，不静默
+忽略）、`INVALID_ENABLED`（enabled 必须真 bool）、`INVALID_INTEGER`
+（ttl/max_uses 必须真 int）、`CONTENT_TOO_LARGE`（413）、`TOKEN_EXISTS`
+（409）、`UNAUTHORIZED`（401）、`ADMIN_FORWARDED_REJECTED`（403，管理请求
+带 Forwarded/X-Forwarded-* 头——管理 API 不许经反代）、`NOT_FOUND`（404）。
+
+创建可带 `Idempotency-Key` 头做幂等重试（同 key 同 body 重放 200 原记录，
+不同 body 409 `IDEMPOTENCY_CONFLICT`）。记录视图含 `state`
+（active/disabled/expired/used_up）、`remaining_uses`（不限为 null）、
+`url`（配了 `SHARE_PUBLIC_BASE` 才有 https 域名链接，否则为空串，用
+`url_path` 自拼）和 `url_path`。管理地址恒为回环
+`http://127.0.0.1:<实际端口>`，公开链接用 public_base，两者永不混用；
+反代挂域名见 `docs/TLS.md`。

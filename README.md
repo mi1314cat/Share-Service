@@ -137,7 +137,9 @@ bash panel.sh show <token> --provider P
 bash panel.sh create --provider P --file F [--tag T] [--ttl H | --expires-at EPOCH] [--max-uses N]
 bash panel.sh set <token> --provider P [--file F] [--enable|--disable] [--used-count N]
 bash panel.sh del <token> --provider P
-bash panel.sh file <文件路径> [--provider file] [--ttl H] [--max-uses N] [--name 名] [--binary]
+bash panel.sh file <文件路径> [--provider file] [--ttl HOURS] [--max-uses N] [--name 名] [--binary]
+bash panel.sh backup [--out 路径]   # 备份数据+env+管理密钥 (0600, 含密钥, 按密钥保管)
+bash panel.sh restore <备份文件> --force
 bash panel.sh fetch <token> [--out 路径]
 bash panel.sh clean [--dry-run]
 bash panel.sh url <token>
@@ -239,14 +241,16 @@ POST   /api/v1/shares/<token>/rotate?provider=…  原子换 token（保留 cont
 
 都是踩过坑才写下来的，改动时不要动：
 
-1. **先扣次数，再发 body** —— 客户端拿到 200 就一定拿到完整 body；
-   任何失败路径（禁用 / 过期 / 用尽 / 无内容）都不消耗额度。
+1. **先扣次数，再发 body** —— 失败路径（禁用 / 过期 / 用尽 / 无内容）不消耗
+   额度；但发送中途断开照扣（防超发优先，锁内扣减、出锁发送）。
 2. **两层互斥**：`threading.Lock`（进程内）+ `flock`（跨进程）。
    只加 flock 时同进程多线程共享 fd，flock 根本不阻塞 ——
    实测 12 个并发请求抢 1 次额度会**全部返回 200**（超发 12 倍）。
 3. **HEAD 不消耗额度**（客户端预检用）。
-4. **provider 隔离**：列表与删除强制带 provider；删除不匹配返回 **404**
-   而不是 403 —— 不泄露"这个 token 存在但不属于你"。
+4. **provider 隔离（防误操作，非权限隔离）**：列表与删除强制带 provider，
+   删除不匹配返回 **404** 不泄露存在性。但全服务共用一把 admin token，
+   持有者改 provider 参数即可读写他人记录——这是同一信任域内的约定隔离，
+   不是权限边界。
 
 ## 数据
 
@@ -280,3 +284,21 @@ docs/INTEGRATION.md     内核侧接入说明
 3. 检测不到服务就调 `install.sh`（幂等，装过就是空操作）。
 4. **只写自己的 `provider`**，不要碰别的。
 5. 卸载自己时**只删自己的记录**，不要动本服务。
+
+## 错误码 / 幂等 / 公开链接（1.3.0）
+
+- 管理 API 错误体：`{"error": "人类可读", "code": "MACHINE_CODE", ...}`，
+  code 如 `PROVIDER_REQUIRED` / `INVALID_PROVIDER` / `UNKNOWN_FIELD` /
+  `CONTENT_TOO_LARGE` / `TOKEN_EXISTS` / `UNAUTHORIZED` / `NOT_FOUND` /
+  `ADMIN_FORWARDED_REJECTED`（管理请求带 Forwarded/X-Forwarded-* 头，403）。
+  未知字段、非严格类型（`enabled:"false"`、`ttl:"3600"`）一律 400，不静默忽略。
+- 创建支持 `Idempotency-Key` 头：同 provider 同 key 同 body 重放返回 200
+  原记录（`idempotent_replay:true`），同 key 不同 body 返回 409
+  `IDEMPOTENCY_CONFLICT`。无人值守重试应带幂等键，不要盲重试造重复链接。
+- 记录视图含 `state`（active/disabled/expired/used_up）与 `remaining_uses`
+  （不限次为 `null`）。
+- `SHARE_PUBLIC_BASE=https://域名` 决定返回的 `url` 与 `panel.sh url/file`
+  的链接；格式错误启动拒绝。管理 API 恒走回环，永不经公开域名。
+  反代挂域名见 `docs/TLS.md`（含 KPanel 绑定注意事项）。
+- 备份：`bash panel.sh backup`（数据+env+管理密钥，0600）；恢复
+  `bash panel.sh restore <文件> --force`。建议定期备份到异地并加密保管。

@@ -15,21 +15,33 @@ Share-Service 默认仍是 HTTP（`SHARE_BIND=::`、端口 9443），**保持兼
 
 ```nginx
 # /home/web/conf.d/share.example.com.conf（全部占位值）
+# token 脱敏日志格式 (http 段定义一次; 或对 /share/ 直接 access_log off)
+# log_format share_redacted '$remote_addr - [$time_local] "$request_method '
+#   '$uri_redacted $server_protocol" $status $body_bytes_sent';
+# map $request_uri $uri_redacted { "~^/share/" "/share/<redacted>"; default $request_uri; }
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name share.example.com;
 
     ssl_certificate     /etc/nginx/certs/share.example.com.crt;
     ssl_certificate_key /etc/nginx/certs/share.example.com.key;
+    add_header Strict-Transport-Security "max-age=15552000" always;
 
-    # 只公开分享读取与健康检查；管理 API 绝不能暴露到公网
+    # 只公开分享读取与健康检查；管理 API 绝不能暴露到公网。
+    # proxy_pass 不带 URI 部分, 原样保留 /share/<token> 路径。
     location /share/ {
+        limit_except GET HEAD { deny all; }
+        access_log off;            # token 不进日志 (或用上面的脱敏格式)
+        proxy_cache off;           # 缓存会吞掉次数扣减语义
         proxy_pass http://127.0.0.1:9443;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
     location = /api/v1/health {
+        limit_except GET { deny all; }
+        proxy_cache off;
         proxy_pass http://127.0.0.1:9443;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
@@ -38,10 +50,17 @@ server {
 }
 ```
 
-2. 如需服务端生成的分享 URL 带 https，设置：
+2. 设置对外公开 base 并收紧监听（管理 API 恒走回环，不经域名）：
 
 ```bash
-SHARE_PUBLIC_BASE=https://share.example.com
+bash install.sh --public-base https://share.example.com \
+  --bind 127.0.0.1 --trust-proxy
+# --public-base 只接受 https://域名[/前缀] (回环测试可 http),
+# 格式错误 install 与服务启动都会拒绝, 不会生成坏链接。
+# SHARE_TRUST_PROXY=1 只让服务采信受信来源的 X-Forwarded-Proto 发 HSTS;
+# 管理 API 另有纵深防御: 带 Forwarded/X-Forwarded-* 头的管理请求一律 403
+# (SHARE_ADMIN_REJECT_FORWARDED=1 默认开), 即使反代 location 被改成整站
+# 转发, 管理面也不会经域名打开。直连回环的管理调用不带这些头, 不受影响。
 ```
 
 3. `docker exec nginx nginx -t && docker exec nginx nginx -s reload` 后，验证：
@@ -53,9 +72,39 @@ curl -fsS --cacert /home/web/certs/share.example.com.crt \
 curl -fsS http://127.0.0.1:9443/api/v1/health
 ```
 
-4. 新入口验收通过、旧链接迁移期结束后，再把 `/etc/proxy-share-service/env`
-   的 `SHARE_BIND=::` 改为 `SHARE_BIND=127.0.0.1` 并重启服务
-   （这一步会让旧的直连 `http://<host>:9443` 链接失效，务必先公告/保留回退）。
+4. 验收（缺一不可）：
+
+```bash
+curl -fsS https://share.example.com/api/v1/health          # 200
+curl -fsSI https://share.example.com/share/<测试token>     # 200 (HEAD 不耗额度)
+curl -s -o /dev/null -w '%{http_code}\n' https://share.example.com/api/v1/shares  # 必须 404
+curl -fsS http://127.0.0.1:9443/api/v1/health             # 回环管理面仍通
+```
+
+   注意 `--bind 127.0.0.1` 后旧的直连 `http://<host>:9443` 链接失效，
+   务必先公告/保留迁移期。若 Nginx 在 Docker 容器里，`127.0.0.1` 指容器
+   自身：upstream 要写宿主机网关地址（如 `host.docker.internal` 或网桥 IP），
+   且服务绑定地址要让容器能到达（绑网桥地址或 `::` + 防火墙限制来源），
+   上线时实测管理 API 经域名返回 404、且服务日志里反代来源符合预期。
+
+## A2. KPanel / Kejilion 域名绑定注意事项
+
+KPanel「域名绑定」默认是**整站反代**到应用端口，生成的 Nginx 配置没有
+location 白名单——直接绑 `127.0.0.1:9443` 会把 `/api/v1/shares` 管理 API
+一并公开（服务看到的来源是 Nginx 回环地址，回环门被绕过，只剩 Bearer）。
+绑定后必须人工核对生成的站点 conf，改成上面 A 节的白名单形态：
+
+1. 只放行 `location /share/`（GET/HEAD）与 `location = /api/v1/health`（GET），
+   `location / { return 404; }`；`proxy_pass` 不带 URI；`proxy_cache off`；
+   `/share/` 关闭或脱敏 access log（token 不进日志）。
+2. 必须绑**独立子域名根路径**（如 `share.example.com/`），不能挂子路径
+   （服务路由是绝对路径，无 base-path 支持）。
+3. 端口钉死：确认实际端口（`/run/proxy-share-service/port`）与反代 upstream
+   一致；端口回避触发后反代会指错端口，绑定/重启后都要复核 health.port。
+4. 改完跑 A 节第 4 步四条验收；面板重新生成站点配置后要重新核对白名单
+   （纵深防御的 forwarded 头拒绝能兜底管理面，但 health/路径暴露仍要靠白名单）。
+5. 最后 `install.sh --public-base https://<域名> --bind <回环或网桥> --trust-proxy`
+   并确认 `panel.sh url <token>` 与各内核 list 输出的都是 https 域名链接。
 
 ## B. 可选：服务内置原生 TLS（`SHARE_TLS_*`）
 
