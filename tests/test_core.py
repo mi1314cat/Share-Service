@@ -95,11 +95,18 @@ class CoreTests(unittest.TestCase):
         self.assertEqual((st, err["code"]), (401, "UNAUTHORIZED"))
 
     def test_strict_validation_no_silent_ignore(self):
-        st, err = self.create(max_use=1)
-        self.assertEqual((st, err["code"]), (400, "UNKNOWN_FIELD"))
-        st, err = self.create(enabled="false")
+        # 未知字段: 警告不拒绝 (兼容老客户端额外字段), 但不静默
+        st, rec = self.create(max_use=1)
+        self.assertEqual(st, 201)
+        self.assertTrue(any("unknown field" in w for w in rec["warnings"]))
+        # enabled 字符串正确解析 (旧版 bool("false")==True 是 bug)
+        st, rec = self.create(enabled="false")
+        self.assertEqual((st, rec["enabled"], rec["state"]), (201, False, "disabled"))
+        st, rec = self.create(ttl="3600")
+        self.assertEqual(st, 201)
+        st, err = self.create(enabled="maybe")
         self.assertEqual((st, err["code"]), (400, "INVALID_ENABLED"))
-        st, err = self.create(ttl="3600")
+        st, err = self.create(ttl=True)
         self.assertEqual(st, 400)
         st, err = self.create(content_type="text/html\r\nSet-Cookie: x=1")
         self.assertEqual((st, err["code"]), (400, "INVALID_CONTENT_TYPE"))
@@ -107,12 +114,13 @@ class CoreTests(unittest.TestCase):
         st, err = self.req("PUT", f"/api/v1/shares/{rec['token']}",
                            {"provider": "xray", "max_uses": "abc"})
         self.assertEqual((st, err["code"]), (400, "INVALID_INTEGER"))
-        st, err = self.req("PUT", f"/api/v1/shares/{rec['token']}",
+        st, upd = self.req("PUT", f"/api/v1/shares/{rec['token']}",
                            {"provider": "xray", "enabled": "false"})
-        self.assertEqual(st, 400)
-        st, err = self.req("PUT", f"/api/v1/shares/{rec['token']}",
-                           {"provider": "xray", "meta": "nope"})
-        self.assertEqual(st, 400)
+        self.assertEqual((st, upd["enabled"]), (200, False))
+        st, upd = self.req("PUT", f"/api/v1/shares/{rec['token']}",
+                           {"provider": "xray", "meta": "nope", "extra_old": 1})
+        self.assertEqual(st, 200)
+        self.assertTrue(upd["warnings"])
 
     def test_forwarded_headers_rejected_for_admin(self):
         for hdr in ("X-Forwarded-For", "X-Forwarded-Proto", "Forwarded"):
@@ -190,3 +198,38 @@ class CoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LegacyCompatTests(CoreTests):
+    """老客户端形态: 旧字段集/旧 header/旧响应字段全部保留。"""
+    def test_old_shape_flow(self):
+        # 旧 create 字段集 (无 enabled/幂等键), 旧响应字段断言
+        st, rec = self.req("POST", "/api/v1/shares", {
+            "provider": "sing-box", "type": "config", "content": "cfg",
+            "content_type": "application/json; charset=utf-8",
+            "ttl": 86400, "max_uses": 5, "meta": {"tag": "full"}})
+        self.assertEqual(st, 201)
+        for k in ("token", "provider", "type", "meta", "created_at",
+                  "expires_at", "max_uses", "used_count", "last_used_at",
+                  "enabled", "state", "content_type", "content_encoding",
+                  "filename", "content_bytes", "content_sha256",
+                  "url_path", "url"):
+            self.assertIn(k, rec)
+        tok = rec["token"]
+        st, lst = self.req("GET", "/api/v1/shares?provider=sing-box")
+        self.assertEqual((st, lst["count"]), (200, 1))
+        st, upd = self.req("PUT", f"/api/v1/shares/{tok}",
+                           {"provider": "sing-box", "content": "cfg2",
+                            "meta": {"tag": "v2"}, "enabled": True})
+        self.assertEqual(st, 200)
+        st, body = self.req("GET", f"/share/{tok}", admin=False)
+        self.assertEqual((st, body), (200, "cfg2"))
+        st, rot = self.req("POST", f"/api/v1/shares/{tok}/rotate?provider=sing-box")
+        self.assertEqual(st, 200)
+        self.assertEqual(rot["rotated_from"], tok)
+        st, dele = self.req("DELETE",
+                            f"/api/v1/shares/{rot['token']}?provider=sing-box")
+        self.assertEqual((st, dele["deleted"]), (200, rot["token"]))
+        # 旧错误体 error 字段保留
+        st, err = self.req("GET", "/api/v1/shares?provider=sing-box", admin=False)
+        self.assertEqual(err["error"], "unauthorized")

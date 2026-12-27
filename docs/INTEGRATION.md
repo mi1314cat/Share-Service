@@ -253,9 +253,7 @@ journalctl -u proxy-share-service -n 50     # 日志（清理动作也会记在�
 
 错误体统一 `{"error": "...", "code": "MACHINE_CODE"}`（可能带
 `field`/`fields`/`limit`/`allowed`）。常用 code：`PROVIDER_REQUIRED`、
-`INVALID_PROVIDER`、`INVALID_TYPE`、`UNKNOWN_FIELD`（未知字段 400，不静默
-忽略）、`INVALID_ENABLED`（enabled 必须真 bool）、`INVALID_INTEGER`
-（ttl/max_uses 必须真 int）、`CONTENT_TOO_LARGE`（413）、`TOKEN_EXISTS`
+`INVALID_PROVIDER`、`INVALID_TYPE`、`INVALID_ENABLED`、`INVALID_INTEGER`、`CONTENT_TOO_LARGE`（413）、`TOKEN_EXISTS`
 （409）、`UNAUTHORIZED`（401）、`ADMIN_FORWARDED_REJECTED`（403，管理请求
 带 Forwarded/X-Forwarded-* 头——管理 API 不许经反代）、`NOT_FOUND`（404）。
 

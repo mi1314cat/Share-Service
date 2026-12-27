@@ -288,10 +288,10 @@ docs/INTEGRATION.md     内核侧接入说明
 ## 错误码 / 幂等 / 公开链接（1.3.0）
 
 - 管理 API 错误体：`{"error": "人类可读", "code": "MACHINE_CODE", ...}`，
-  code 如 `PROVIDER_REQUIRED` / `INVALID_PROVIDER` / `UNKNOWN_FIELD` /
-  `CONTENT_TOO_LARGE` / `TOKEN_EXISTS` / `UNAUTHORIZED` / `NOT_FOUND` /
+  code 如 `PROVIDER_REQUIRED` / `INVALID_PROVIDER` / `CONTENT_TOO_LARGE` / `TOKEN_EXISTS` / `UNAUTHORIZED` / `NOT_FOUND` /
   `ADMIN_FORWARDED_REJECTED`（管理请求带 Forwarded/X-Forwarded-* 头，403）。
-  未知字段、非严格类型（`enabled:"false"`、`ttl:"3600"`）一律 400，不静默忽略。
+  未知字段与旧类型形态（`enabled:"false"`、`ttl:"3600"`）兼容接受，
+  在响应 `warnings` 里明确提示，不静默也不拒绝老客户端。
 - 创建支持 `Idempotency-Key` 头：同 provider 同 key 同 body 重放返回 200
   原记录（`idempotent_replay:true`），同 key 不同 body 返回 409
   `IDEMPOTENCY_CONFLICT`。无人值守重试应带幂等键，不要盲重试造重复链接。

@@ -52,6 +52,7 @@ import os
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 PROVIDER = os.environ.get("SHARE_PROVIDER", "mihomo")
@@ -96,7 +97,42 @@ def actual_port() -> str:
 
 
 def base_url() -> str:
+    """管理 API 地址: 恒回环, 永不经公开域名。"""
     return "http://127.0.0.1:%s" % actual_port()
+
+
+def public_base() -> str:
+    """公开链接前缀发现: SHARE_PUBLIC_BASE 环境变量 > 服务 env 文件 >
+    (调用方再看 health.public_base / 记录 url)。未配置返回空串,
+    链接回退 admin 回环地址并在 stderr 警告。"""
+    v = os.environ.get("SHARE_PUBLIC_BASE", "").strip().rstrip("/")
+    if v:
+        return v
+    try:
+        with open(ENV_FILE, encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip().startswith("SHARE_PUBLIC_BASE="):
+                    return line.strip().split("=", 1)[1].strip().rstrip("/")
+    except OSError:
+        pass
+    return ""
+
+
+def _with_public_url(data):
+    """给记录补 url: 服务已给 https url 就用它; 否则 public_base 拼;
+    都没有则回环拼 + 警告。增量字段, 旧字段不动。"""
+    if isinstance(data, dict) and data.get("url_path"):
+        if not data.get("url"):
+            pub = public_base()
+            if pub:
+                data["url"] = pub + data["url_path"]
+            else:
+                data["url"] = base_url() + data["url_path"]
+                sys.stderr.write(
+                    "share_client: 未配置 SHARE_PUBLIC_BASE, url 为回环地址\n")
+        data.setdefault("admin_base", base_url())
+        data.setdefault("public_base", public_base() or None)
+    return data
 
 
 def admin_token() -> str:
@@ -175,7 +211,10 @@ def cmd_ensure(_):
         return 0
     # 没装 → 从独立项目安装。它是公共基础服务, 装上之后 SB/X 会直接复用。
     sys.stderr.write("share_client: 公共分享服务不在, 正在从独立项目安装...\n")
-    installer = "/tmp/proxy-share-service-install.sh"
+    import tempfile
+    fd, installer = tempfile.mkstemp(prefix="proxy-share-service-install-",
+                                     suffix=".sh")
+    os.close(fd)
     try:
         urllib.request.urlretrieve(INSTALL_URL, installer)
     except Exception as e:  # noqa: BLE001
@@ -196,17 +235,18 @@ def cmd_token_file(_):
 
 
 def cmd_list(a):
-    q = "?provider=%s" % PROVIDER
+    q = "?provider=%s" % urllib.parse.quote(PROVIDER, safe="")
     if a.type:
         q += "&type=%s" % a.type
     data = api_ok("GET", "/api/v1/shares" + q)
-    print(json.dumps(data.get("shares", []), ensure_ascii=False))
+    print(json.dumps([_with_public_url(r) for r in data.get("shares", [])],
+                     ensure_ascii=False))
     return 0
 
 
 def cmd_get(a):
-    data = api_ok("GET", "/api/v1/shares/%s?provider=%s" % (a.token, PROVIDER))
-    print(json.dumps(data, ensure_ascii=False))
+    data = api_ok("GET", "/api/v1/shares/%s?provider=%s" % (urllib.parse.quote(a.token, safe=""), urllib.parse.quote(PROVIDER, safe="")))
+    print(json.dumps(_with_public_url(data), ensure_ascii=False))
     return 0
 
 
@@ -246,7 +286,7 @@ def cmd_create(a):
     if a.expires_at is not None:
         body["expires_at"] = a.expires_at  # 迁移用: 保留原到期时间 (含"已过期")
     data = api_ok("POST", "/api/v1/shares", body)
-    print(json.dumps(data, ensure_ascii=False))
+    print(json.dumps(_with_public_url(data), ensure_ascii=False))
     return 0
 
 
@@ -255,7 +295,12 @@ def cmd_update(a):
     if a.content_file or a.content is not None:
         body["content"] = _content_from(a)
     if a.enabled is not None:
-        body["enabled"] = (a.enabled == "true")
+        if a.enabled.strip().lower() in ("true", "1", "yes"):
+            body["enabled"] = True
+        elif a.enabled.strip().lower() in ("false", "0", "no"):
+            body["enabled"] = False
+        else:
+            die("--enabled 只接受 true/false")
     if a.meta:
         try:
             body["meta"] = json.loads(a.meta)
@@ -271,7 +316,7 @@ def cmd_update(a):
 
 
 def cmd_delete(a):
-    data = api_ok("DELETE", "/api/v1/shares/%s?provider=%s" % (a.token, PROVIDER))
+    data = api_ok("DELETE", "/api/v1/shares/%s?provider=%s" % (urllib.parse.quote(a.token, safe=""), urllib.parse.quote(PROVIDER, safe="")))
     print(json.dumps(data, ensure_ascii=False))
     return 0
 

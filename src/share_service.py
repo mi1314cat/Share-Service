@@ -214,6 +214,33 @@ def _strict_int(value):
     return value
 
 
+def _legacy_int(value):
+    """兼容旧客户端的数字形态: int / 整数值 float / 数字字符串。
+    返回 (值或None, 是否旧形态)。bool 拒绝 (ttl:true->1 是 bug 不是契约)。"""
+    if isinstance(value, bool):
+        return None, False
+    if isinstance(value, int):
+        return value, False
+    if isinstance(value, float) and value.is_integer():
+        return int(value), True
+    if isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
+        return int(value.strip()), True
+    return None, False
+
+
+def _legacy_bool(value):
+    """兼容旧形态 enabled: bool / "true"/"false"/"1"/"0" / 0/1。
+    字符串 "false" 正确解析为 False (旧版 bool("false")==True 是 bug)。"""
+    if isinstance(value, bool):
+        return value, False
+    if isinstance(value, str) and value.strip().lower() in (
+            "true", "false", "1", "0", "yes", "no"):
+        return value.strip().lower() in ("true", "1", "yes"), True
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value), True
+    return None, False
+
+
 def _safe_int(value, default=0) -> int:
     if isinstance(value, bool):
         return default
@@ -927,11 +954,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(413, "REQUEST_TOO_LARGE", "request body too large", limit=MAX_BODY)
         if err or not isinstance(data, dict):
             return self._err(400, "INVALID_JSON", "invalid json")
+        warnings = []
         unknown = sorted(set(data) - CREATE_FIELDS)
         if unknown:
-            return self._err(400, "UNKNOWN_FIELD",
-                             "unknown field(s): %s" % ", ".join(unknown),
-                             fields=unknown)
+            # 兼容: 老客户端可能传额外字段, 警告不拒绝 (响应 warnings + 日志)
+            warnings.append("unknown field(s) ignored: %s" % ", ".join(unknown))
+            log("warning: create unknown fields %s provider=%s"
+                % (",".join(unknown), data.get("provider", "")))
         provider = data.get("provider", "")
         rtype = data.get("type", "node")
         content = data.get("content", "")
@@ -975,20 +1004,26 @@ class Handler(BaseHTTPRequestHandler):
         if len(json.dumps(meta, ensure_ascii=False).encode("utf-8")) > MAX_META_BYTES:
             return self._err(413, "META_TOO_LARGE", "meta too large",
                              limit=MAX_META_BYTES, field="meta")
-        enabled = data.get("enabled", True)
-        if not isinstance(enabled, bool):
+        enabled, _leg = _legacy_bool(data.get("enabled", True))
+        if enabled is None:
             return self._err(400, "INVALID_ENABLED", "enabled must be a boolean",
                              field="enabled")
-        ttl = _strict_int(data.get("ttl", 0))
-        max_uses = _strict_int(data.get("max_uses", 0))
+        if _leg:
+            warnings.append("enabled: legacy non-boolean form accepted")
+        ttl, _l1 = _legacy_int(data.get("ttl", 0))
+        max_uses, _l2 = _legacy_int(data.get("max_uses", 0))
         if ttl is None or max_uses is None:
             return self._err(400, "INVALID_INTEGER",
                              "ttl/max_uses must be integers")
+        if _l1 or _l2:
+            warnings.append("ttl/max_uses: legacy numeric form accepted")
         if ttl < 0 or max_uses < 0:
             return self._err(400, "INVALID_INTEGER", "ttl/max_uses must be >= 0")
         now = int(time.time())
         if data.get("expires_at") is not None:
-            expires_at = _strict_int(data["expires_at"])
+            expires_at, _leg = _legacy_int(data["expires_at"])
+            if _leg:
+                warnings.append("expires_at: legacy numeric form accepted")
             if expires_at is None:
                 return self._err(400, "INVALID_INTEGER",
                                  "expires_at must be an integer", field="expires_at")
@@ -1064,6 +1099,8 @@ class Handler(BaseHTTPRequestHandler):
         body = public_view(rec, now)
         if idem_key:
             body["idempotent_replay"] = False
+        if warnings:
+            body["warnings"] = warnings
         self._json(201, body)
 
     def _provider_arg(self, provider: str):
@@ -1109,11 +1146,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(413, "REQUEST_TOO_LARGE", "request body too large", limit=MAX_BODY)
         if err or not isinstance(data, dict):
             return self._err(400, "INVALID_JSON", "invalid json")
+        warnings = []
         unknown = sorted(set(data) - UPDATE_FIELDS)
         if unknown:
-            return self._err(400, "UNKNOWN_FIELD",
-                             "unknown field(s): %s" % ", ".join(unknown),
-                             fields=unknown)
+            warnings.append("unknown field(s) ignored: %s" % ", ".join(unknown))
+            log("warning: update unknown fields %s" % ",".join(unknown))
         provider = data.get("provider", self._qs().get("provider", ""))
         if not isinstance(provider, str):
             return self._err(400, "INVALID_PROVIDER", "invalid provider", field="provider")
@@ -1167,41 +1204,61 @@ class Handler(BaseHTTPRequestHandler):
                 updates["filename"] = _clean_filename(data["filename"])
             if "meta" in data:
                 if not isinstance(data["meta"], dict):
-                    return self._err(400, "INVALID_META", "meta must be an object",
-                                     field="meta")
-                if len(json.dumps(data["meta"], ensure_ascii=False).encode()) > MAX_META_BYTES:
-                    return self._err(413, "META_TOO_LARGE", "meta too large",
-                                     limit=MAX_META_BYTES, field="meta")
-                updates["meta"] = data["meta"]
+                    # 兼容旧行为: 非 dict meta 忽略不改, 但明确警告不静默
+                    warnings.append("meta: non-object ignored (legacy behaviour)")
+                    data = {k: v for k, v in data.items() if k != "meta"}
+                else:
+                    if len(json.dumps(data["meta"], ensure_ascii=False).encode()) > MAX_META_BYTES:
+                        return self._err(413, "META_TOO_LARGE", "meta too large",
+                                         limit=MAX_META_BYTES, field="meta")
+                    updates["meta"] = data["meta"]
             if "enabled" in data:
-                if not isinstance(data["enabled"], bool):
+                _en, _leg = _legacy_bool(data["enabled"])
+                if _en is None:
                     return self._err(400, "INVALID_ENABLED",
                                      "enabled must be a boolean", field="enabled")
-                updates["enabled"] = data["enabled"]
+                if _leg:
+                    warnings.append("enabled: legacy non-boolean form accepted")
+                updates["enabled"] = _en
             for field in ("max_uses", "used_count"):
                 if field in data:
-                    v = _strict_int(data[field])
-                    if v is None or v < 0:
+                    v, _leg = _legacy_int(data[field])
+                    if v is None:
                         return self._err(400, "INVALID_INTEGER",
-                                         "%s must be an integer >= 0" % field,
+                                         "%s must be an integer" % field,
                                          field=field)
+                    if _leg:
+                        warnings.append("%s: legacy numeric form accepted" % field)
+                    if v < 0:  # 兼容旧行为: 负数钳制为 0 并警告
+                        warnings.append("%s: negative value clamped to 0" % field)
+                        v = 0
                     updates[field] = v
             if "ttl" in data:
-                ttl = _strict_int(data["ttl"])
-                if ttl is None or ttl < 0:
+                ttl, _leg = _legacy_int(data["ttl"])
+                if ttl is None:
                     return self._err(400, "INVALID_INTEGER",
-                                     "ttl must be an integer >= 0", field="ttl")
+                                     "ttl must be an integer", field="ttl")
+                if _leg:
+                    warnings.append("ttl: legacy numeric form accepted")
+                if ttl < 0:
+                    warnings.append("ttl: negative value clamped to 0")
+                    ttl = 0
                 updates["expires_at"] = (int(time.time()) + ttl) if ttl else 0
             if "expires_at" in data:
-                exp = _strict_int(data["expires_at"])
+                exp, _leg = _legacy_int(data["expires_at"])
                 if exp is None or exp < 0:
                     return self._err(400, "INVALID_INTEGER",
                                      "expires_at must be an integer >= 0",
                                      field="expires_at")
+                if _leg:
+                    warnings.append("expires_at: legacy numeric form accepted")
                 updates["expires_at"] = exp
             rec.update(updates)
             save_record(rec)
-        self._json(200, public_view(rec, int(time.time())))
+        body = public_view(rec, int(time.time()))
+        if warnings:
+            body["warnings"] = warnings
+        self._json(200, body)
 
     # ---------- 管理: 原子换 token ----------
     def _rotate(self, token: str):
