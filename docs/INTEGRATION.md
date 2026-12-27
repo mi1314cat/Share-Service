@@ -36,6 +36,10 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/api/v1/shares" \
 ```
 
 客户端以后访问 `GET /share/<token>` 就能拿到你放进去的 `content`。
+内容是 sing-box JSON 时，链接后加 `/tun?platform=android`（手机）或
+`/tun?platform=desktop`（桌面，默认）可拿到注入 TUN 入站、DNS 走隧道、
+hijack-dns 重排后的完整配置，次数/TTL 与原链接共用；非 sing-box JSON
+访问 `/tun` 返回 422 且不扣次数。记录视图含 `tun_url`/`tun_url_path`。
 
 ---
 
@@ -134,6 +138,8 @@ python3 share_client.py health
 |---|---|---|
 | GET | `/share/<token>` | 200 内容 / 404 不存在 / 410 失效（禁用·过期·用尽）/ 503 暂不可用 |
 | HEAD | `/share/<token>` | 200 预检，**不消耗额度** |
+| GET | `/share/<token>/tun?platform=android\|desktop` | sing-box JSON 内容注入 TUN 后下发；次数/TTL 与原链接同一条记录；非 sing-box JSON 422 `TUN_CONTENT_UNSUPPORTED` 不扣次数；平台非法 400 `INVALID_PLATFORM` |
+| HEAD | `/share/<token>/tun` | 同上预检，**不消耗额度**（Content-Length 为变换后大小） |
 | GET | `/api/v1/health` | 健康 + `api_version` + 各 provider 计数 |
 
 ### 管理（`Authorization: Bearer <admin.token>`，默认只接受回环来源）

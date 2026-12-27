@@ -186,6 +186,8 @@ bash panel.sh uninstall [--force] [--purge]
 GET  /share/<token>      200 内容 / 404 不存在 / 410 失效 / 503 暂不可用
 HEAD /share/<token>      200 预检，不消耗额度（Content-Length 是**真实大小**，
                          客户端能在下载前判断值不值得拉）
+GET  /share/<token>/tun  sing-box JSON 内容注入 TUN 后下发（见下）
+HEAD /share/<token>/tun  同上预检，不消耗额度
 GET  /api/v1/health      健康 + API 版本 + 各 provider 计数 + 各类上限
 
 带 `filename` 的记录会回 `Content-Disposition: attachment; …`，浏览器点开即下载。
@@ -302,3 +304,25 @@ docs/INTEGRATION.md     内核侧接入说明
   反代挂域名见 `docs/TLS.md`（含 KPanel 绑定注意事项）。
 - 备份：`bash panel.sh backup`（数据+env+管理密钥，0600）；恢复
   `bash panel.sh restore <文件> --force`。建议定期备份到异地并加密保管。
+
+## /tun 变体（1.4.0）
+
+原分享链接后加 `/tun`，同一条记录（同一 token / TTL / 次数，GET 扣 1 次、
+HEAD 不扣）下发**带 TUN 入站的完整 sing-box 配置**，给手机 SagerNet /
+桌面命令行 sing-box 直接导入——没有 tun 入站，SagerNet 不会启动
+VpnService，表现为节点测速正常但流量不进代理。
+
+- `?platform=android`：手机用，含 `override_android_vpn`（Android 专属，
+  与 `auto_detect_interface` 配对防回环）。面板展示手机链接时应把参数拼好。
+- `?platform=desktop`（默认）：Windows/Linux/macOS 用，不写 Android 字段。
+- 内容是 sing-box JSON（单节点 `{outbounds:[…]}`、全量聚合、完整客户端
+  配置都行）时注入：TUN 入站（不写 `stack`）、sniff + hijack-dns 排到
+  `ip_is_private` 之前、缺失时补 direct/DNS（境外 DoH 走隧道防泄露，
+  引导解析直连）/`route.final`。
+- 内容不是 sing-box JSON（mihomo YAML、xray JSON、文件分享）时明确
+  `422 {"code":"TUN_CONTENT_UNSUPPORTED"}`，**不消耗次数**；平台参数
+  非法 `400 INVALID_PLATFORM`，同样不扣。原链接行为不变、原样下发。
+- 记录视图新增 `tun_url` / `tun_url_path`（与 `url` 同源拼法）。
+- 反代白名单：`location /share/` 前缀形态天然覆盖 `/tun` 子路径，
+  不要写成 `location ~ ^/share/[0-9a-f]{32}$` 这类精确匹配，否则
+  `/tun` 会被反代 404（见 `docs/TLS.md`）。

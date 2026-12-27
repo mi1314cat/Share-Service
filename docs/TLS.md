@@ -30,6 +30,8 @@ server {
 
     # 只公开分享读取与健康检查；管理 API 绝不能暴露到公网。
     # proxy_pass 不带 URI 部分, 原样保留 /share/<token> 路径。
+    # 前缀形态同时覆盖 /share/<token>/tun 变体 (手机 TUN 配置);
+    # 不要改成 location ~ ^/share/[0-9a-f]{32}$ 精确匹配, /tun 会被 404。
     location /share/ {
         limit_except GET HEAD { deny all; }
         access_log off;            # token 不进日志 (或用上面的脱敏格式)
@@ -77,6 +79,7 @@ curl -fsS http://127.0.0.1:9443/api/v1/health
 ```bash
 curl -fsS https://share.example.com/api/v1/health          # 200
 curl -fsSI https://share.example.com/share/<测试token>     # 200 (HEAD 不耗额度)
+curl -fsSI "https://share.example.com/share/<测试token>/tun?platform=android"  # sing-box JSON 分享应 200; 非 JSON 应 422 (均不耗额度)
 curl -s -o /dev/null -w '%{http_code}\n' https://share.example.com/api/v1/shares  # 必须 404
 curl -fsS http://127.0.0.1:9443/api/v1/health             # 回环管理面仍通
 ```
@@ -94,7 +97,8 @@ location 白名单——直接绑 `127.0.0.1:9443` 会把 `/api/v1/shares` 管�
 一并公开（服务看到的来源是 Nginx 回环地址，回环门被绕过，只剩 Bearer）。
 绑定后必须人工核对生成的站点 conf，改成上面 A 节的白名单形态：
 
-1. 只放行 `location /share/`（GET/HEAD）与 `location = /api/v1/health`（GET），
+1. 只放行 `location /share/`（GET/HEAD，前缀形态覆盖 `/share/<token>/tun`
+   变体；不要用精确匹配正则把 `/tun` 挡在外面）与 `location = /api/v1/health`（GET），
    `location / { return 404; }`；`proxy_pass` 不带 URI；`proxy_cache off`；
    `/share/` 关闭或脱敏 access log（token 不进日志）。
 2. 必须绑**独立子域名根路径**（如 `share.example.com/`），不能挂子路径

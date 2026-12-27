@@ -6,6 +6,9 @@ share_service.py — 公共分享服务 (proxy-share-service)
     只做   : Token / TTL / max_uses / used_count / expires_at
              content 存储与读取 / 创建 / 查询 / 更新 / 删除 / 过期判断
     绝不做 : 解析 content / 认识 mihomo·sing-box·xray 的任何字段
+             (唯一例外: /share/<token>/tun 变体 —— 它把 sing-box JSON
+              内容注入 TUN 入站后下发, 见 make_tun_variant; 原链接的
+              content 仍是不可解析字节, 原样下发)
 
     content 对本服务是**不可解析的字节**。provider 与 type 都只是元数据,
     只用于存储与过滤, 服务内部**不允许出现**任何按 provider 分支的逻辑。
@@ -24,6 +27,11 @@ share_service.py — 公共分享服务 (proxy-share-service)
     公开 (不认证, 这就是分享链接本身):
         GET  /share/<token>        200 内容 / 404 不存在 / 410 失效 / 503 暂不可用
         HEAD /share/<token>        200 预检, **不消耗额度**
+        GET  /share/<token>/tun    sing-box JSON 内容注入 TUN 后下发
+                                   (?platform=android|desktop, 默认 desktop;
+                                    次数/TTL 与原链接同一条记录; 非 sing-box
+                                    JSON 明确 422 且不消耗额度)
+        HEAD /share/<token>/tun    同上预检, 不消耗额度
         GET  /api/v1/health        健康 + 版本 + 各 provider 计数
 
    管理 (需 Bearer 认证, 且默认只接受回环来源):
@@ -69,7 +77,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 API_VERSION = 1
 
 # ---- 配置 (全部来自环境变量; 安装器写 /etc/proxy-share-service/env) ----
@@ -677,6 +685,10 @@ def public_view(rec: dict, now: int) -> dict:
         "content_sha256": content_hash(rec),
         "url_path": "/share/" + str(rec.get("token", "")),
         "url": (PUBLIC_BASE + "/share/" + str(rec.get("token", ""))) if PUBLIC_BASE else "",
+        # /tun 变体与原链接共用同一条记录 (同一 token/TTL/次数);
+        # 只有 sing-box JSON 内容能用, 其余内容访问它会得到明确 422。
+        "tun_url_path": "/share/" + str(rec.get("token", "")) + "/tun",
+        "tun_url": (PUBLIC_BASE + "/share/" + str(rec.get("token", "")) + "/tun") if PUBLIC_BASE else "",
     }
 
 
@@ -746,6 +758,284 @@ def start_cleaner() -> None:
     t.start()
     log("自动清理已启用: 每 %ds 一次, 宽限期 %ds (用完/过期的记录会被删除)"
         % (CLEAN_INTERVAL, CLEAN_GRACE))
+
+
+
+# =============================================================
+# /share/<token>/tun —— sing-box JSON 内容的 TUN 变体
+#
+# 为什么在分享服务做而不是让每个内核各发一条: 手机 (SagerNet) 没有
+# tun 入站就不会启动 VpnService (节点测速正常但流量不进代理), 而分享
+# 内容 (SB 单节点 {outbounds:[...]} / 全量 {outbounds,route.final})
+# 恰恰不带入站、DNS、路由规则。用户在原分享链接后加 /tun 就该拿到
+# 能直接导入手机的完整配置, 不该再去面板里另建一条链接。
+#
+# 语义与 SB 客户端局域网分发 (sub_server.py /sub/<token>/tun) 对齐:
+#   * tun 入站不写 stack (省略=system; mixed 需要 gVisor, 多数手机
+#     内核没编; stack 字段本身新版已废弃)
+#   * override_android_vpn 只在 platform=android 写 (Android 专属,
+#     与 auto_detect_interface 配对防回环); desktop 明确摘除
+#   * hijack-dns 排到 ip_is_private 之前 (TUN 的 DNS 地址在私有段,
+#     顺序反了 DNS 查询被当内网直连, 图标出来但完全打不开网页)
+#   * DNS 上游 detour 走代理隧道 (防泄露 + 解析结果与出口匹配),
+#     但 default_domain_resolver 那个上游保持直连 (引导解析不能
+#     依赖还没建起来的隧道)
+# 与 sub_server 的区别: 分享内容可能**完全没有** dns/route.rules/
+# direct/PROXY (单节点与全量聚合都是), 这里必须把缺的补齐, 而不是
+# 假设面板已经生成好。补齐只发生在 /tun 响应里, 存储的 content 不变。
+# =============================================================
+class TunVariantError(ValueError):
+    """content 不是可注入 TUN 的 sing-box JSON。code 供客户端区分。"""
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+_TUN_PLATFORMS = ("android", "desktop")
+_DNS_NET_TYPES = ("https", "quic", "tls", "h3", "http", "tcp", "udp")
+
+
+def _tun_is_foreign_resolver(srv):
+    host = str(srv.get("server", "")).lower()
+    if host in ("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4",
+                "9.9.9.9", "149.112.112.112", "208.67.222.222"):
+        return True
+    name = str((srv.get("tls") or {}).get("server_name", "")).lower() \
+        if isinstance(srv.get("tls"), dict) else ""
+    return name.endswith(("cloudflare-dns.com", "dns.google",
+                          "dns.quad9.net", "dns.nextdns.io"))
+
+
+def _tun_sanitize_outbounds(cfg):
+    """旧格式出站清理 (与 SB sub_server 同语义): SSR 删除并摘引用,
+    旧 WireGuard outbound 转 endpoint。原样发给新版内核整份 check 失败。"""
+    obs = cfg.get("outbounds") or []
+    eps = cfg.get("endpoints") or []
+    if not isinstance(eps, list):
+        raise TunVariantError("TUN_CONTENT_UNSUPPORTED",
+                              "endpoints is not a list")
+    removed, keep = set(), []
+    for o in obs:
+        t = str(o.get("type") or "").lower()
+        if t in ("ssr", "shadowsocksr"):
+            if o.get("tag"):
+                removed.add(o["tag"])
+            continue
+        if t == "wireguard":
+            peer = {"address": o.get("server"), "port": o.get("server_port"),
+                    "public_key": o.get("peer_public_key") or o.get("public_key"),
+                    "allowed_ips": o.get("allowed_ips") or ["0.0.0.0/0", "::/0"]}
+            addr = o.get("local_address") or o.get("address") or []
+            if not (o.get("tag") and peer["address"] and peer["port"]
+                    and peer["public_key"] and o.get("private_key") and addr):
+                if o.get("tag"):
+                    removed.add(o["tag"])
+                continue
+            ep = {"type": "wireguard", "tag": o["tag"], "address": addr,
+                  "private_key": o["private_key"], "peers": [peer]}
+            if o.get("mtu"):
+                ep["mtu"] = o["mtu"]
+            eps.append(ep)
+            continue
+        keep.append(o)
+    if removed:
+        pruned = []
+        for o in keep:
+            if o.get("type") in ("selector", "urltest") \
+                    and isinstance(o.get("outbounds"), list):
+                members = [m for m in o["outbounds"] if m not in removed]
+                if not members:
+                    continue
+                o = dict(o, outbounds=members)
+                if o.get("default") in removed or o.get("default") not in members:
+                    if "default" in o:
+                        o["default"] = members[0]
+            pruned.append(o)
+        keep = pruned
+    cfg["outbounds"] = keep
+    if eps:
+        cfg["endpoints"] = eps
+    else:
+        cfg.pop("endpoints", None)
+
+
+def make_tun_variant(raw: bytes, platform: str = "desktop") -> bytes:
+    """sing-box JSON bytes -> 带 TUN 的完整配置 bytes。
+
+    非 JSON / 不是 sing-box 形态 (如 mihomo YAML、xray JSON、文件分享)
+    抛 TunVariantError —— 调用方必须明确报错且**不消耗次数**, 绝不能
+    把原内容冒充 TUN 配置发出去 (手机导入后静默不走代理最难排查)。
+    """
+    if platform not in _TUN_PLATFORMS:
+        raise TunVariantError(
+            "INVALID_PLATFORM",
+            "platform must be android or desktop, got %r" % (platform,))
+    try:
+        cfg = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise TunVariantError(
+            "TUN_CONTENT_UNSUPPORTED",
+            "content is not sing-box JSON; /tun only works for "
+            "sing-box JSON shares (use the plain link for YAML/file shares)")
+    if not isinstance(cfg, dict):
+        raise TunVariantError("TUN_CONTENT_UNSUPPORTED",
+                              "content JSON is not a sing-box config object")
+    obs = cfg.get("outbounds")
+    eps = cfg.get("endpoints") or []
+    # xray JSON 的出站用 protocol 不用 type; mihomo 是 YAML 根本进不来。
+    # 认不出 sing-box 形态就明确拒绝, 不猜、不硬改别人的配置。
+    if not isinstance(obs, list) or not obs \
+            or not all(isinstance(o, dict) for o in obs) \
+            or not any(o.get("type") for o in obs) \
+            or any(o.get("protocol") and not o.get("type") for o in obs):
+        raise TunVariantError(
+            "TUN_CONTENT_UNSUPPORTED",
+            "content JSON has no sing-box outbounds; /tun only works "
+            "for sing-box JSON shares")
+    if not isinstance(eps, list) or not all(isinstance(e, dict) for e in eps):
+        raise TunVariantError("TUN_CONTENT_UNSUPPORTED",
+                              "endpoints is not a list of objects")
+
+    _tun_sanitize_outbounds(cfg)
+    obs = cfg["outbounds"]
+    eps = cfg.get("endpoints") or []
+    tags = [o["tag"] for o in obs + eps if o.get("tag")]
+    special = ("direct", "block", "dns")
+    nodes = [o for o in obs + eps
+             if o.get("tag") and o.get("type") not in special]
+    if not nodes:
+        raise TunVariantError("TUN_CONTENT_UNSUPPORTED",
+                              "no usable proxy outbound in content")
+    route = cfg.get("route")
+    if route is None:
+        route = cfg["route"] = {}
+    if not isinstance(route, dict):
+        raise TunVariantError("TUN_CONTENT_UNSUPPORTED",
+                              "route is not a JSON object")
+    # 代理目标: route.final (有效且非 direct) > PROXY > selector/urltest
+    # > 第一个节点。单节点分享没有 final/PROXY, 靠最后一档。
+    final = route.get("final")
+    if final in tags and final not in special:
+        target = final
+    elif "PROXY" in tags:
+        target = "PROXY"
+    else:
+        grp = [o["tag"] for o in obs
+               if o.get("type") in ("selector", "urltest") and o.get("tag")]
+        target = grp[0] if grp else nodes[0]["tag"]
+    route["final"] = target
+
+    # 路由规则引用的 direct 必须显式存在 (1.14.6+ 不再隐式兜底)
+    if "direct" not in tags:
+        obs.insert(0, {"type": "direct", "tag": "direct"})
+
+    # 入站整份替换为 TUN: 原内容里的 mixed 等入站是生成方机器的监听
+    # 安排, 发到手机上轻则端口冲突、重则把代理暴露到局域网。
+    cfg["inbounds"] = [{
+        "type": "tun", "tag": "tun-in",
+        "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+        "mtu": 9000, "auto_route": True, "strict_route": True,
+    }]
+    # clash_api 的 external_ui 是生成方本机绝对路径, 手机上不存在
+    exp = cfg.get("experimental")
+    if isinstance(exp, dict) and isinstance(exp.get("clash_api"), dict):
+        exp["clash_api"].pop("external_ui", None)
+
+    rules = route.get("rules")
+    if rules is None:
+        rules = route["rules"] = []
+    if not isinstance(rules, list) \
+            or not all(isinstance(r, dict) for r in rules):
+        raise TunVariantError("TUN_CONTENT_UNSUPPORTED",
+                              "route.rules is not a list of objects")
+    # 缺的补齐: sniff (TUN 流量只有 IP) / hijack-dns (接管 53) /
+    # ip_is_private 直连 (局域网不进隧道)
+    if not any(r.get("action") == "hijack-dns" for r in rules):
+        rules.insert(0, {"port": 53, "action": "hijack-dns"})
+        rules.insert(0, {"protocol": "dns", "action": "hijack-dns"})
+    if not any(r.get("ip_is_private") for r in rules):
+        rules.append({"ip_is_private": True, "outbound": "direct"})
+    # 重排: sniff 最前, 其次 hijack-dns, 然后才是其余 (含 ip_is_private)
+    sniff = [r for r in rules if r.get("action") == "sniff"] or [{"action": "sniff"}]
+    hijack = [r for r in rules if r.get("action") == "hijack-dns"]
+    rest = [r for r in rules
+            if r.get("action") not in ("sniff", "hijack-dns")]
+    route["rules"] = sniff[:1] + hijack + rest
+
+    route["auto_detect_interface"] = True
+    if platform == "android":
+        route["override_android_vpn"] = True
+    else:
+        route.pop("override_android_vpn", None)
+
+    # ---- DNS ----
+    dns = cfg.get("dns")
+    if dns is not None and not isinstance(dns, dict):
+        raise TunVariantError("TUN_CONTENT_UNSUPPORTED",
+                              "dns is not a JSON object")
+    if not isinstance(dns, dict) or not dns.get("servers"):
+        # 分享内容没有 DNS (SB 单节点/全量就是这样): 补一份能用的。
+        # dns-remote 走隧道 (防泄露、结果与出口匹配); dns-direct 直连
+        # 只做引导解析 (解析节点域名), 两者都是 IP 字面量不依赖系统 DNS。
+        cfg["dns"] = {"servers": [
+            {"type": "https", "tag": "dns-remote", "server": "1.1.1.1",
+             "server_port": 443, "path": "/dns-query",
+             "tls": {"enabled": True, "server_name": "cloudflare-dns.com"},
+             "detour": target},
+            {"type": "https", "tag": "dns-direct", "server": "223.5.5.5",
+             "server_port": 443, "path": "/dns-query",
+             "tls": {"enabled": True, "server_name": "dns.alidns.com"}},
+        ], "final": "dns-remote"}
+        route["default_domain_resolver"] = {"server": "dns-direct"}
+    else:
+        servers = dns["servers"]
+        if not isinstance(servers, list) \
+                or not all(isinstance(x, dict) for x in servers):
+            raise TunVariantError("TUN_CONTENT_UNSUPPORTED",
+                                  "dns.servers is not a list of objects")
+        # 引导解析器: 已有就尊重 (保持直连), 没有就挑一个国内/本地上游
+        # 保持直连并登记; 都没有才补 dns-direct。
+        ddr = route.get("default_domain_resolver")
+        resolver = ddr.get("server") if isinstance(ddr, dict) else ddr
+        srv_tags = [x.get("tag") for x in servers]
+        if resolver not in srv_tags:
+            resolver = None
+            for x in servers:
+                if x.get("type") in ("local", "hosts") and x.get("tag"):
+                    resolver = x["tag"]; break
+            if resolver is None:
+                for x in servers:
+                    if x.get("type") in _DNS_NET_TYPES and x.get("tag") \
+                            and not _tun_is_foreign_resolver(x):
+                        resolver = x["tag"]; break
+            if resolver is None:
+                if "dns-direct" not in srv_tags:
+                    servers.append({
+                        "type": "https", "tag": "dns-direct",
+                        "server": "223.5.5.5", "server_port": 443,
+                        "path": "/dns-query",
+                        "tls": {"enabled": True,
+                                "server_name": "dns.alidns.com"}})
+                resolver = "dns-direct"
+            route["default_domain_resolver"] = {"server": resolver}
+        elif isinstance(ddr, str):
+            # 字符串形态新版内核可能报 deprecated, 统一成对象形态
+            route["default_domain_resolver"] = {"server": resolver}
+        for x in servers:
+            if x.get("type") in _DNS_NET_TYPES:
+                if x.get("tag") == resolver:
+                    x.pop("detour", None)   # 引导解析必须直连
+                else:
+                    x["detour"] = target    # 其余 DNS 走隧道防泄露
+        # final 优先境外上游 (结果与代理出口匹配), 但不能是引导解析器
+        ordered = [x for x in servers if _tun_is_foreign_resolver(x)] + \
+                  [x for x in servers if not _tun_is_foreign_resolver(x)]
+        for x in ordered:
+            if x.get("tag") and x["tag"] != resolver \
+                    and x.get("type") in _DNS_NET_TYPES:
+                dns["final"] = x["tag"]
+                break
+    return json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8")
 
 
 # =============================================================
@@ -910,7 +1200,7 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     # ---------- 公开: 分享访问 ----------
-    def _serve_share(self, token: str):
+    def _serve_share(self, token: str, tun_platform=None):
         if not TOKEN_RE.match(token):
             return self._send(404, b"not found\n")
         # 锁内只做判定+扣减+取 body, 出锁再发送: 慢读客户端不能持锁
@@ -935,16 +1225,34 @@ class Handler(BaseHTTPRequestHandler):
                         result = (503, b"content unavailable\n",
                                   "text/plain; charset=utf-8", {})
                     else:
+                        result = None
                         ctype = rec.get("content_type", "text/yaml; charset=utf-8")
                         extra = {}
                         cd = content_disposition(rec)
                         if cd:
                             extra["Content-Disposition"] = cd
-                        if self.command != "HEAD":
+                        if tun_platform is not None:
+                            # 先变换成功才扣次数: 非 sing-box JSON / 平台
+                            # 非法时明确报错且不消耗额度 (与 404/410 同
+                            # 语义)。HEAD 同样走变换, Content-Length 是
+                            # 变换后的真实大小, 但不扣次数。
+                            try:
+                                body = make_tun_variant(body, tun_platform)
+                            except TunVariantError as e:
+                                http = 400 if e.code == "INVALID_PLATFORM" else 422
+                                err = json.dumps(
+                                    {"error": str(e), "code": e.code},
+                                    ensure_ascii=False).encode("utf-8")
+                                result = (http, err,
+                                          "application/json; charset=utf-8", {})
+                            else:
+                                ctype = "application/json; charset=utf-8"
+                        if result is None and self.command != "HEAD":
                             rec["used_count"] = _safe_int(rec.get("used_count", 0)) + 1
                             rec["last_used_at"] = int(time.time())
                             save_record(rec)
-                        result = (200, body, ctype, extra)
+                        if result is None:
+                            result = (200, body, ctype, extra)
         return self._send(*result)
 
     # ---------- 管理: 创建 ----------
@@ -1335,8 +1643,16 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_admin():
                 return
             return self._get_one(m.group(1))
+        m = re.match(r"^/share/([^/]+)(/tun)?$", path)
+        if m:
+            if m.group(2):
+                # 默认 desktop (与 SB 局域网 /tun 一致); 手机链接应显式
+                # 带 ?platform=android, 面板展示时就把参数拼好。
+                platform = self._qs().get("platform", "desktop")
+                return self._serve_share(m.group(1), tun_platform=platform)
+            return self._serve_share(m.group(1))
         if path.startswith("/share/"):
-            return self._serve_share(path[len("/share/"):])
+            return self._send(404, b"not found\n")
         if path.startswith("/api/"):
             return self._err(404, "NOT_FOUND", "not found")
         return self._send(404, b"not found\n")
