@@ -1,2 +1,11 @@
 __pycache__/
 *.pyc
+.pytest_cache/
+*.pyo
+.DS_Store
+*.log
+.env*
+*.key
+*.pem
+credentials*
+*token*

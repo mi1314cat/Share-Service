@@ -1,5 +1,7 @@
 # proxy-share-service
 
+当前版本 **1.4.0**（仓库根目录 `VERSION` 文件，与 `src/share_service.py` 的 `VERSION` 常量保持一致；`/health` 亦回报该版本）。
+
 一个**公共的分享链接服务**：只管"怎么存、怎么发 Token、怎么限制时间和次数、怎么访问"。
 
 它**不生成也不解析**任何内核的配置。
@@ -271,6 +273,7 @@ POST   /api/v1/shares/<token>/rotate?provider=…  原子换 token（保留 cont
 ## 文件
 
 ```
+VERSION                 当前版本号（与 src/share_service.py 的 VERSION 一致）
 install.sh              安装 / 升级 / 卸载（含端口回避、幂等）
 panel.sh                管理面板（可被其它脚本非交互调用）
 src/share_service.py    服务本体（纯标准库，零第三方依赖）
