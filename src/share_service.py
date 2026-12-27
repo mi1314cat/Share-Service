@@ -54,6 +54,7 @@ import contextlib
 import fcntl
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -68,14 +69,14 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 API_VERSION = 1
 
 # ---- 配置 (全部来自环境变量; 安装器写 /etc/proxy-share-service/env) ----
 DATA_DIR = os.environ.get("SHARE_DATA_DIR", "/var/lib/proxy-share-service")
 PORT = int(os.environ.get("SHARE_PORT", "9443"))
 # 对外可达地址, 只用于拼分享 URL 给调用方看。留空则健康检查里返回相对路径。
-PUBLIC_BASE = os.environ.get("SHARE_PUBLIC_BASE", "").rstrip("/")
+PUBLIC_BASE_RAW = os.environ.get("SHARE_PUBLIC_BASE", "").strip()
 BIND_ADDR = os.environ.get("SHARE_BIND", "::")     # 默认双栈
 # 可选原生 TLS：auto = 配了证书+私钥就启用；off = 显式关闭；require = 必须有 TLS
 TLS_MODE = (os.environ.get("SHARE_TLS_MODE", "auto").strip().lower() or "auto")
@@ -94,6 +95,11 @@ ADMIN_TOKEN_FILE = os.environ.get("SHARE_ADMIN_TOKEN_FILE",
 PORT_FILE = os.environ.get("SHARE_PORT_FILE", "/run/proxy-share-service/port")
 # 管理 API 是否只接受回环来源。默认开 —— 管理 API 与公开访问必须分离。
 ADMIN_LOOPBACK_ONLY = os.environ.get("SHARE_ADMIN_LOOPBACK_ONLY", "1") == "1"
+# 反代纵深防御: 管理请求带 Forwarded/X-Forwarded-* 头即拒绝 (默认开)。
+# Nginx 在本机反代时来源变回环, 回环门会被绕过; 直连回环的管理调用不带
+# 这些头, 经反代的必带。关掉它等于把管理面暴露面交给反代 location 配置。
+ADMIN_REJECT_FORWARDED = os.environ.get(
+    "SHARE_ADMIN_REJECT_FORWARDED", "1").strip().lower() in ("1", "true", "yes", "on")
 # 端口被占时向后找多少个
 PORT_SCAN_RANGE = int(os.environ.get("SHARE_PORT_SCAN", "200"))
 
@@ -128,6 +134,93 @@ MAX_BODY = MAX_FILE_CONTENT * 2 + 65536
 # 只是借这套 token/TTL/次数 的机制把文件发出去。
 VALID_TYPES = ("node", "config", "file")
 VALID_TLS_MODES = ("auto", "off", "require")
+CREATE_FIELDS = {"provider", "type", "content", "content_encoding",
+                 "content_type", "filename", "meta", "ttl", "expires_at",
+                 "max_uses", "token", "enabled"}
+UPDATE_FIELDS = {"provider", "content", "content_encoding", "content_type",
+                 "filename", "meta", "enabled", "max_uses", "used_count",
+                 "ttl", "expires_at"}
+MAX_META_BYTES = 64 * 1024
+_CONTENT_TYPE_RE = re.compile(
+    r"^[!#$&^_.+\-0-9A-Za-z]+/[!#$&^_.+\-0-9A-Za-z]+"
+    r"(?:\s*;\s*[!#$&^_.+\-0-9A-Za-z]+="
+    r"(?:[!#$&^_.+\-0-9A-Za-z]+|\"[^\"\r\n]*\"))*$")
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().strip("[]").lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_public_base(value) -> str:
+    """校验并规范化 SHARE_PUBLIC_BASE; 不合法抛 ValueError。
+
+    必须是 https://host[:port][/prefix] (回环测试可 http), 无 userinfo/
+    query/fragment/空白。链接生成只信这个静态配置, 配错就该启动时报错,
+    而不是把坏链接发出去。"""
+    v = str(value or "").strip()
+    if not v:
+        return ""
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in v):
+        raise ValueError("SHARE_PUBLIC_BASE contains whitespace/control chars")
+    u = urllib.parse.urlsplit(v)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("SHARE_PUBLIC_BASE must be https://host[/prefix]")
+    if u.username or u.password or u.query or u.fragment:
+        raise ValueError("SHARE_PUBLIC_BASE must not contain userinfo/query/fragment")
+    try:
+        _ = u.port
+    except ValueError:
+        raise ValueError("SHARE_PUBLIC_BASE has an invalid port")
+    if u.scheme == "http" and not _is_loopback_host(u.hostname):
+        raise ValueError("SHARE_PUBLIC_BASE must use https (http only for loopback)")
+    path = u.path.rstrip("/")
+    if ".." in path.split("/"):
+        raise ValueError("SHARE_PUBLIC_BASE path must not contain '..'")
+    return urllib.parse.urlunsplit((u.scheme, u.netloc, path, "", ""))
+
+
+try:
+    PUBLIC_BASE = validate_public_base(PUBLIC_BASE_RAW)
+    PUBLIC_BASE_ERROR = ""
+except ValueError as _e:
+    PUBLIC_BASE = ""
+    PUBLIC_BASE_ERROR = str(_e)
+
+
+def clean_content_type(value, default="text/plain; charset=utf-8"):
+    """content_type 进响应头, 必须过形状校验 (防 CRLF 头注入); 不合法返回 None。"""
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        return None
+    v = value.strip()
+    if not v:
+        return default
+    if len(v) > 200 or not v.isascii() or not _CONTENT_TYPE_RE.match(v):
+        return None
+    return v
+
+
+def _strict_int(value):
+    """严格整数: bool/float/字符串一律拒绝 (ttl:true->1、ttl:"3600" 都不该静默接受)。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _safe_int(value, default=0) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def tls_enabled() -> bool:
@@ -278,16 +371,43 @@ def content_hash(rec: dict) -> str:
 def log(msg: str) -> None:
     # ★ 日志里绝不出现完整 token: 32hex token 只保留前 6 位 + ".."。
     #   `/share/<token>` 请求行、created/deleted 日志、异常文本都可能带 token;
+    #   64hex 的 admin token 同样脱敏到前 6 位。
     #   在唯一出口统一脱敏, 避免以后新增日志时漏掉。
     sys.stderr.write("[share-service] %s\n" % _redact_secrets(msg))
     sys.stderr.flush()
 
 
-_SECRET_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{32}(?![0-9a-fA-F])")
+_SECRET_TOKEN_RE = re.compile(
+    r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{32})(?![0-9a-fA-F])")
 
 
 def _redact_secrets(text) -> str:
     return _SECRET_TOKEN_RE.sub(lambda m: m.group(0)[:6] + "..", str(text))
+
+
+def _norm_ip(peer: str) -> str:
+    p = (peer or "").strip().strip("[]").lower()
+    if p.startswith("::ffff:"):
+        p = p[len("::ffff:"):]
+    return p
+
+
+def _peer_trusted(peer: str) -> bool:
+    """TRUSTED_PROXIES 精确 IP 或 CIDR; ::ffff:127.0.0.1 与 127.0.0.1 等价。"""
+    p = _norm_ip(peer)
+    if not p:
+        return False
+    for entry in TRUSTED_PROXIES:
+        e = _norm_ip(entry)
+        if e == p:
+            return True
+        if "/" in e:
+            try:
+                if ipaddress.ip_address(p) in ipaddress.ip_network(e, strict=False):
+                    return True
+            except ValueError:
+                continue
+    return False
 
 
 def _handler_is_https(handler) -> bool:
@@ -304,7 +424,7 @@ def _handler_is_https(handler) -> bool:
         peer = handler.client_address[0] if handler.client_address else ""
     except Exception:  # noqa: BLE001
         return False
-    if peer not in TRUSTED_PROXIES:
+    if not _peer_trusted(peer):
         return False
     proto = (handler.headers.get("X-Forwarded-Proto") or "").split(",")[0]
     return proto.strip().lower() == "https"
@@ -360,12 +480,53 @@ def record_path(provider: str, token: str) -> str:
     return os.path.join(provider_dir(provider), token + ".json")
 
 
+def normalize_record(rec, provider: str, token: str):
+    """把磁盘记录归一化; 结构性损坏返回 None (隔离单条, 不拖垮 health/list)。
+
+    合法 JSON 但字段类型错 (列表/字符串/null) 以前会让 effective_state/
+    public_view 抛错, 一条坏记录拖垮全服务。这里统一强制类型+默认值。"""
+    if not isinstance(rec, dict):
+        return None
+    out = dict(rec)
+    out["token"] = token
+    out["provider"] = provider
+    out["type"] = rec.get("type") if rec.get("type") in VALID_TYPES else "node"
+    out["content"] = rec.get("content") if isinstance(rec.get("content"), str) else ""
+    out["content_encoding"] = (rec.get("content_encoding")
+                               if rec.get("content_encoding") in ("utf-8", "base64")
+                               else "utf-8")
+    out["content_type"] = clean_content_type(
+        rec.get("content_type"), "text/yaml; charset=utf-8") \
+        or "text/yaml; charset=utf-8"
+    out["filename"] = _clean_filename(rec.get("filename", ""))
+    out["meta"] = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+    for k in ("created_at", "expires_at", "max_uses", "used_count", "last_used_at"):
+        out[k] = max(0, _safe_int(rec.get(k, 0)))
+    en = rec.get("enabled", True)
+    if isinstance(en, bool):
+        out["enabled"] = en
+    elif isinstance(en, str) and en.strip().lower() in ("true", "false"):
+        out["enabled"] = en.strip().lower() == "true"
+    elif en in (0, 1):
+        out["enabled"] = bool(en)
+    else:
+        out["enabled"] = True
+    return out
+
+
 def load_record(provider: str, token: str):
+    if not LABEL_RE.match(provider or "") or not TOKEN_RE.match(token or ""):
+        return None
     try:
         with open(record_path(provider, token), encoding="utf-8") as fh:
-            return json.load(fh)
-    except (FileNotFoundError, json.JSONDecodeError):
+            rec = json.load(fh)
+    except (OSError, json.JSONDecodeError):
         return None
+    norm = normalize_record(rec, provider, token)
+    if norm is None:
+        log("warning: skipping malformed record provider=%s token=%s"
+            % (provider, token))
+    return norm
 
 
 def save_record(rec: dict) -> None:
@@ -380,8 +541,18 @@ def save_record(rec: dict) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(rec, fh, indent=1, ensure_ascii=False)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+    try:
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 def delete_record(provider: str, token: str) -> bool:
@@ -428,10 +599,8 @@ def list_records(provider: str, rtype: str = "") -> list:
     for n in names:
         if not n.endswith(".json"):
             continue
-        try:
-            with open(os.path.join(d, n), encoding="utf-8") as fh:
-                rec = json.load(fh)
-        except (OSError, json.JSONDecodeError):
+        rec = load_record(provider, n[:-len(".json")])
+        if rec is None:
             continue
         if rtype and rec.get("type") != rtype:
             continue
@@ -443,18 +612,20 @@ def effective_state(rec: dict, now: int) -> str:
     """有效 / 已禁用 / 已过期 / 已用尽。只读判断, 不改记录。"""
     if not rec.get("enabled", True):
         return "disabled"
-    exp = int(rec.get("expires_at", 0))
-    if exp and now > exp:
+    exp = _safe_int(rec.get("expires_at", 0))
+    if exp and now >= exp:
         return "expired"
-    mu = int(rec.get("max_uses", 0))
-    if mu and int(rec.get("used_count", 0)) >= mu:
+    mu = _safe_int(rec.get("max_uses", 0))
+    if mu and _safe_int(rec.get("used_count", 0)) >= mu:
         return "used_up"
     return "active"
 
 
 def public_view(rec: dict, now: int) -> dict:
     """给调用方的元数据视图 —— 不含 content (列表接口不该拖几 MB 内容)。"""
-    exp = int(rec.get("expires_at", 0))
+    exp = _safe_int(rec.get("expires_at", 0))
+    _mu = _safe_int(rec.get("max_uses", 0))
+    _used = _safe_int(rec.get("used_count", 0))
     return {
         "token": rec.get("token"),
         "provider": rec.get("provider"),
@@ -462,8 +633,9 @@ def public_view(rec: dict, now: int) -> dict:
         "meta": rec.get("meta", {}),
         "created_at": rec.get("created_at", 0),
         "expires_at": exp,
-        "max_uses": int(rec.get("max_uses", 0)),
-        "used_count": int(rec.get("used_count", 0)),
+        "max_uses": _mu,
+        "used_count": _used,
+        "remaining_uses": (max(0, _mu - _used) if _mu else None),
         "last_used_at": rec.get("last_used_at", 0),
         "enabled": rec.get("enabled", True),
         "state": effective_state(rec, now),
@@ -491,46 +663,35 @@ def cleanup_once(now: int | None = None, dry: bool = False) -> int:
     正在被消费的记录删掉 (客户端拿到 200 之后记录没了, 用户看不到使用痕迹)。
     """
     now = now or int(time.time())
-    dead = []
-    for provider in iter_providers():
-        for rec in list_records(provider):
-            # 主动禁用的不删 —— 那是用户的记录, 不是垃圾
-            if not rec.get("enabled", True):
-                continue
-            exp = int(rec.get("expires_at", 0))
-            mu = int(rec.get("max_uses", 0))
-            used = int(rec.get("used_count", 0))
-            # 用 >= 而不是 >: 宽限期为 0 时, "刚刚用尽"必须当场可删。
-            # 用 > 的话同一秒内判定不成立, 一条用完的记录要等到下一个清理周期
-            # 才消失 —— 实测就是这样漏掉了一条 (4 条里只删了 1 条)。
-            if exp and now >= exp + CLEAN_GRACE:
-                dead.append((provider, rec["token"], "expired"))
-            elif mu and used >= mu:
-                # 用尽的以**最后一次使用时间**为基准算宽限期, 不是创建时间 ——
-                # 一条 30 天前创建、刚刚才被拉走的分享不该立刻消失。
-                base = int(rec.get("last_used_at", 0)) or int(rec.get("created_at", 0))
-                if now >= base + CLEAN_GRACE:
-                    dead.append((provider, rec["token"], "used_up"))
-    if not dead:
-        return 0
-    if dry:
-        # 只报告不删。★ 判据必须与真删**同一段代码** —— 面板另写一套
-        # "我猜清理器会删谁" 的逻辑, 迟早和这里漂移 (实测就出现过: 面板把
-        # 一条已禁用且过期的记录报成"待清理", 而清理器按规则根本不碰它,
-        # 因为主动禁用是用户的记录, 不是垃圾)。
-        for provider, token, why in dead:
-            log("cleanup(dry-run): 会删除 %s 记录 provider=%s token=%s (%s)"
-                % (why, provider, token[:12] + "..", why))
-        return len(dead)
+    # 扫描+判定+删除全在锁内: 扫描后管理员续期/重置次数/禁用的记录
+    # 不会被误删 (以前锁外扫描、锁内不复检直接删)。
     with share_lock():
+        dead = []
+        for provider in iter_providers():
+            for rec in list_records(provider):
+                if not rec.get("enabled", True):
+                    continue
+                exp = _safe_int(rec.get("expires_at", 0))
+                mu = _safe_int(rec.get("max_uses", 0))
+                used = _safe_int(rec.get("used_count", 0))
+                if exp and now >= exp + CLEAN_GRACE:
+                    dead.append((provider, rec["token"], "expired"))
+                elif mu and used >= mu:
+                    base = _safe_int(rec.get("last_used_at", 0)) or _safe_int(rec.get("created_at", 0))
+                    if now >= base + CLEAN_GRACE:
+                        dead.append((provider, rec["token"], "used_up"))
+        if dry:
+            for provider, token, why in dead:
+                log("cleanup(dry-run): 会删除 %s 记录 provider=%s token=%s (%s)"
+                    % (why, provider, token[:6] + "..", why))
+            return len(dead)
         n = 0
         for provider, token, why in dead:
             if delete_record(provider, token):
                 n += 1
                 log("cleanup: 删除 %s 记录 provider=%s token=%s (%s)"
-                    % (why, provider, token[:12] + "..", why))
+                    % (why, provider, token[:6] + "..", why))
         return n
-
 
 def start_cleaner() -> None:
     """后台定时清理。AUTO_CLEAN=0 时完全不启动。"""
@@ -565,7 +726,9 @@ def start_cleaner() -> None:
 # =============================================================
 class Handler(BaseHTTPRequestHandler):
     server_version = "proxy-share-service/" + VERSION
+    sys_version = ""
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     # ---------- 基础工具 ----------
     def log_message(self, fmt, *a):
@@ -581,6 +744,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code: int, body: bytes = b"",
               ctype: str = "text/plain; charset=utf-8", extra: dict | None = None):
+        ctype = clean_content_type(ctype) or "text/plain; charset=utf-8"
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -588,14 +752,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "sandbox")
         if HSTS_MAX_AGE > 0 and _handler_is_https(self):
             self.send_header("Strict-Transport-Security",
                              "max-age=%d" % HSTS_MAX_AGE)
         for k, v in (extra or {}).items():
+            if any(c in str(k) + str(v) for c in "\r\n"):
+                continue
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD" and body:
             self.wfile.write(body)
+
+    def _err(self, http: int, code: str, message: str, **extra):
+        """统一错误体: 旧 error 字符串保留兼容, 新增机器可读 code。"""
+        body = {"error": message, "code": code}
+        body.update(extra)
+        return self._json(http, body)
 
     def _json(self, code: int, obj):
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
@@ -603,23 +776,44 @@ class Handler(BaseHTTPRequestHandler):
 
     def _peer_is_loopback(self) -> bool:
         ip = self.client_address[0] if self.client_address else ""
-        return ip in ("127.0.0.1", "::1") or ip.startswith("127.") \
-            or ip.startswith("::ffff:127.")
+        return _is_loopback_host(ip)
 
     def _is_https(self) -> bool:
         return _handler_is_https(self)
 
-    def _admin_ok(self) -> bool:
-        """管理 API 的两道门: 来源必须是回环 + Bearer 必须对。"""
-        if ADMIN_LOOPBACK_ONLY and not self._peer_is_loopback():
+    def _has_forwarded_headers(self) -> bool:
+        try:
+            keys = [k.lower() for k in self.headers.keys()]
+        except Exception:  # noqa: BLE001
             return False
+        return any(k == "forwarded" or k.startswith("x-forwarded-")
+                   for k in keys)
+
+    def _admin_check(self):
+        """返回 (ok, http, code, message)。三道门: 非反代转发 + 回环 + Bearer。"""
+        if ADMIN_REJECT_FORWARDED and self._has_forwarded_headers():
+            return (False, 403, "ADMIN_FORWARDED_REJECTED",
+                    "admin API must not be reached via a reverse proxy")
+        if ADMIN_LOOPBACK_ONLY and not self._peer_is_loopback():
+            return (False, 401, "UNAUTHORIZED", "unauthorized")
         want = load_admin_token()
         if not want:
-            return False
+            return (False, 401, "UNAUTHORIZED", "unauthorized")
         got = self.headers.get("Authorization", "")
         if not got.startswith("Bearer "):
-            return False
-        return hmac.compare_digest(got[7:].strip(), want)
+            return (False, 401, "UNAUTHORIZED", "unauthorized")
+        if not hmac.compare_digest(got[7:].strip(), want):
+            return (False, 401, "UNAUTHORIZED", "unauthorized")
+        return (True, 200, "", "")
+
+    def _admin_ok(self) -> bool:
+        return self._admin_check()[0]
+
+    def _require_admin(self) -> bool:
+        ok, http, code, msg = self._admin_check()
+        if not ok:
+            self._err(http, code, msg)
+        return ok
 
     def _read_json(self):
         """返回 (data, err); err 为 None 表示成功。
@@ -684,6 +878,7 @@ class Handler(BaseHTTPRequestHandler):
             "max_content_bytes": MAX_CONTENT,
             "max_file_bytes": MAX_FILE_CONTENT,
             "admin_configured": bool(load_admin_token()),
+            "admin_reject_forwarded": ADMIN_REJECT_FORWARDED,
             "providers": provs,
         })
 
@@ -691,276 +886,332 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_share(self, token: str):
         if not TOKEN_RE.match(token):
             return self._send(404, b"not found\n")
+        # 锁内只做判定+扣减+取 body, 出锁再发送: 慢读客户端不能持锁
+        # 阻塞全部 share/管理/清理。扣减仍在发送前 (断开照扣, 防超发)。
         with share_lock():
             rec = None
-            provider = ""
-            # token 全局唯一但存在 provider 子目录下 —— 需要找到它属于谁。
-            # 这里不引入索引文件: 记录数量是几十级, 扫一遍足够且没有一致性负担。
-            for p in iter_providers():
-                rec = load_record(p, token)
+            for prov in iter_providers():
+                rec = load_record(prov, token)
                 if rec is not None:
-                    provider = p
                     break
             if rec is None:
-                return self._send(404, b"not found\n")
-
-            state = effective_state(rec, int(time.time()))
-            if state == "disabled":
-                return self._send(410, b"disabled\n")
-            if state == "expired":
-                return self._send(410, b"expired\n")
-            if state == "used_up":
-                return self._send(410, b"used up\n")
-
-            content = rec.get("content", "")
-            if not content:
-                return self._send(503, b"content unavailable\n")
-
-            body = content_raw(rec)
-            ctype = rec.get("content_type", "text/yaml; charset=utf-8")
-            extra = {}
-            cd = content_disposition(rec)
-            if cd:
-                extra["Content-Disposition"] = cd
-
-            if self.command == "HEAD":
-                # 只做存在性预检: 不消耗额度。
-                # 但 Content-Length 要报**真实大小** —— 传空 body 会发 0,
-                # 客户端就没法在下载前判断值不值得拉。_send 对 HEAD 只写头
-                # 不写体, 所以这里把真 body 传进去是安全的。
-                return self._send(200, body, ctype, extra)
-
-            # 提交消费: 在发出响应体之前扣减 —— 拿到 200 必然拿到完整 body
-            rec["used_count"] = int(rec.get("used_count", 0)) + 1
-            rec["last_used_at"] = int(time.time())
-            save_record(rec)
-
-            return self._send(200, body, ctype, extra)
+                result = (404, b"not found\n", "text/plain; charset=utf-8", {})
+            else:
+                state = effective_state(rec, int(time.time()))
+                if state in ("disabled", "expired", "used_up"):
+                    msg = {"disabled": b"disabled\n", "expired": b"expired\n",
+                           "used_up": b"used up\n"}[state]
+                    result = (410, msg, "text/plain; charset=utf-8", {})
+                else:
+                    body = content_raw(rec)
+                    if not body:
+                        result = (503, b"content unavailable\n",
+                                  "text/plain; charset=utf-8", {})
+                    else:
+                        ctype = rec.get("content_type", "text/yaml; charset=utf-8")
+                        extra = {}
+                        cd = content_disposition(rec)
+                        if cd:
+                            extra["Content-Disposition"] = cd
+                        if self.command != "HEAD":
+                            rec["used_count"] = _safe_int(rec.get("used_count", 0)) + 1
+                            rec["last_used_at"] = int(time.time())
+                            save_record(rec)
+                        result = (200, body, ctype, extra)
+        return self._send(*result)
 
     # ---------- 管理: 创建 ----------
     def _create(self):
         data, err = self._read_json()
         if err == "too_large":
-            return self._json(413, {"error": "request body too large", "limit": MAX_BODY})
+            return self._err(413, "REQUEST_TOO_LARGE", "request body too large", limit=MAX_BODY)
         if err or not isinstance(data, dict):
-            return self._json(400, {"error": "invalid json"})
-
-        provider = str(data.get("provider", "")).strip()
-        rtype = str(data.get("type", "node")).strip()
+            return self._err(400, "INVALID_JSON", "invalid json")
+        unknown = sorted(set(data) - CREATE_FIELDS)
+        if unknown:
+            return self._err(400, "UNKNOWN_FIELD",
+                             "unknown field(s): %s" % ", ".join(unknown),
+                             fields=unknown)
+        provider = data.get("provider", "")
+        rtype = data.get("type", "node")
         content = data.get("content", "")
-
-        if not LABEL_RE.match(provider):
-            return self._json(400, {"error": "invalid provider"})
+        if not isinstance(provider, str) or not LABEL_RE.match(provider.strip()):
+            return self._err(400, "INVALID_PROVIDER", "invalid provider", field="provider")
+        provider = provider.strip()
         if rtype not in VALID_TYPES:
-            return self._json(400, {"error": "invalid type",
-                                    "allowed": list(VALID_TYPES)})
+            return self._err(400, "INVALID_TYPE", "invalid type",
+                             allowed=list(VALID_TYPES), field="type")
         if not isinstance(content, str) or not content:
-            return self._json(400, {"error": "content required"})
-        enc = str(data.get("content_encoding", "utf-8")).strip() or "utf-8"
+            return self._err(400, "CONTENT_REQUIRED", "content required", field="content")
+        enc = data.get("content_encoding", "utf-8")
         if enc not in ("utf-8", "base64"):
-            return self._json(400, {"error": "invalid content_encoding",
-                                    "allowed": ["utf-8", "base64"]})
-        # 上限按类型分: 配置 4 MiB 足够, 文件给得多一些 (可调)
+            return self._err(400, "INVALID_CONTENT_ENCODING",
+                             "invalid content_encoding",
+                             allowed=["utf-8", "base64"], field="content_encoding")
         limit = MAX_FILE_CONTENT if rtype == "file" else MAX_CONTENT
-        if len(content.encode("utf-8")) > limit:
-            return self._json(413, {"error": "content too large",
-                                    "limit": limit, "type": rtype})
-        # 标了 base64 就必须真能解码 (见 _update 里同样的理由)
+        # 上限按解码后字节数判 (base64 膨胀不该让 12-16MiB 文件被误拒)
         if enc == "base64":
             try:
-                base64.b64decode(content, validate=True)
+                raw_len = len(base64.b64decode(content, validate=True))
             except Exception:
-                return self._json(400, {"error": "content is not valid base64"})
-
+                return self._err(400, "INVALID_BASE64",
+                                 "content is not valid base64", field="content")
+        else:
+            raw_len = len(content.encode("utf-8"))
+        if raw_len > limit:
+            return self._err(413, "CONTENT_TOO_LARGE", "content too large",
+                             limit=limit, type=rtype, field="content")
+        ctype = clean_content_type(data.get("content_type", "text/yaml; charset=utf-8"),
+                                   "text/yaml; charset=utf-8")
+        if ctype is None:
+            return self._err(400, "INVALID_CONTENT_TYPE", "invalid content_type",
+                             field="content_type")
+        if "filename" in data and not isinstance(data["filename"], str):
+            return self._err(400, "INVALID_FILENAME", "filename must be a string",
+                             field="filename")
         meta = data.get("meta", {})
         if not isinstance(meta, dict):
-            return self._json(400, {"error": "meta must be an object"})
-
-        now = int(time.time())
-        try:
-            ttl = int(data.get("ttl", 0))
-            max_uses = int(data.get("max_uses", 0))
-        except (TypeError, ValueError):
-            return self._json(400, {"error": "ttl/max_uses must be integers"})
+            return self._err(400, "INVALID_META", "meta must be an object", field="meta")
+        if len(json.dumps(meta, ensure_ascii=False).encode("utf-8")) > MAX_META_BYTES:
+            return self._err(413, "META_TOO_LARGE", "meta too large",
+                             limit=MAX_META_BYTES, field="meta")
+        enabled = data.get("enabled", True)
+        if not isinstance(enabled, bool):
+            return self._err(400, "INVALID_ENABLED", "enabled must be a boolean",
+                             field="enabled")
+        ttl = _strict_int(data.get("ttl", 0))
+        max_uses = _strict_int(data.get("max_uses", 0))
+        if ttl is None or max_uses is None:
+            return self._err(400, "INVALID_INTEGER",
+                             "ttl/max_uses must be integers")
         if ttl < 0 or max_uses < 0:
-            return self._json(400, {"error": "ttl/max_uses must be >= 0"})
-
-        # expires_at: 绝对到期时间, 优先于 ttl。
-        #
-        # ★ 这是**迁移**必需的: 内核把旧实现里的分享导进来时, 有些记录**已经
-        #   过期**了 —— 用 ttl 表达不了"过去的时间点"(ttl 只能是非负数),
-        #   按 `ttl = 旧expires - now` 算会得到 0, 而 0 的语义是**永久**,
-        #   于是过期分享会被复活成永久链接。实测踩到。
+            return self._err(400, "INVALID_INTEGER", "ttl/max_uses must be >= 0")
+        now = int(time.time())
         if data.get("expires_at") is not None:
-            try:
-                expires_at = int(data["expires_at"])
-            except (TypeError, ValueError):
-                return self._json(400, {"error": "expires_at must be an integer"})
+            expires_at = _strict_int(data["expires_at"])
+            if expires_at is None:
+                return self._err(400, "INVALID_INTEGER",
+                                 "expires_at must be an integer", field="expires_at")
             if expires_at < 0:
-                return self._json(400, {"error": "expires_at must be >= 0"})
+                return self._err(400, "INVALID_INTEGER",
+                                 "expires_at must be >= 0", field="expires_at")
         else:
             expires_at = (now + ttl) if ttl else 0
+        token_in = data.get("token", "")
+        if not isinstance(token_in, str):
+            return self._err(400, "INVALID_TOKEN", "invalid token (expect 32 hex)",
+                             field="token")
+        token = token_in.strip().lower()
+        if token and not TOKEN_RE.match(token):
+            return self._err(400, "INVALID_TOKEN", "invalid token (expect 32 hex)",
+                             field="token")
+        idem_key = (self.headers.get("Idempotency-Key") or "").strip()
+        if idem_key and (len(idem_key) > 128
+                         or any(ord(c) < 0x21 or ord(c) > 0x7e for c in idem_key)):
+            return self._err(400, "INVALID_IDEMPOTENCY_KEY",
+                             "invalid Idempotency-Key header")
+        fingerprint = hashlib.sha256(json.dumps(
+            data, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
-        # token: 一般由服务生成。允许管理侧**指定**是为了迁移 ——
-        # 内核把旧实现里的分享导入进来时必须沿用原 token, 否则已经发出去的
-        # 链接会全部失效。形状与唯一性都在这里校验。
-        token = str(data.get("token", "")).strip().lower()
-        if token:
-            if not TOKEN_RE.match(token):
-                return self._json(400, {"error": "invalid token (expect 32 hex)"})
-            with share_lock():
+        # 幂等重放/指定 token 唯一性/生成碰撞/保存 全在同一锁内 (防 TOCTOU)
+        with share_lock():
+            if idem_key:
+                for rec0 in list_records(provider):
+                    if rec0.get("idempotency_key") == idem_key:
+                        if rec0.get("idempotency_fingerprint") == fingerprint:
+                            body = public_view(rec0, now)
+                            body["idempotent_replay"] = True
+                            return self._json(200, body)
+                        return self._err(
+                            409, "IDEMPOTENCY_CONFLICT",
+                            "Idempotency-Key already used with a different body")
+            if token:
                 for p_ in iter_providers():
                     if load_record(p_, token) is not None:
-                        return self._json(409, {"error": "token already exists",
-                                                "provider": p_})
-        else:
-            token = secrets.token_hex(16)
-
-        rec = {
-            "token": token,
-            "provider": provider,
-            "type": rtype,
-            "content": content,
-            "content_encoding": enc,
-            "content_type": str(data.get("content_type", "text/yaml; charset=utf-8")),
-            # filename 只用于发 Content-Disposition (浏览器点开就是下载)。
-            # 必须清掉换行与引号 —— 它直接进 HTTP 头, 未净化就是一个头注入。
-            "filename": _clean_filename(data.get("filename", "")),
-            "meta": meta,
-            "created_at": now,
-            "expires_at": expires_at,
-            "max_uses": max_uses,
-            "used_count": 0,
-            "enabled": True,
-            "last_used_at": 0,
-        }
-        with share_lock():
+                        return self._err(409, "TOKEN_EXISTS",
+                                         "token already exists", provider=p_)
+                if len(set(token)) <= 4:
+                    log("warning: low-entropy specified token provider=%s token=%s"
+                        % (provider, token))
+            else:
+                token = secrets.token_hex(16)
+                for _ in range(8):
+                    if not any(load_record(p_, token) is not None
+                               for p_ in iter_providers()):
+                        break
+                    token = secrets.token_hex(16)
+                else:
+                    return self._err(500, "TOKEN_ALLOC_FAILED",
+                                     "could not allocate a new token")
+            rec = {
+                "token": token, "provider": provider, "type": rtype,
+                "content": content, "content_encoding": enc,
+                "content_type": ctype,
+                "filename": _clean_filename(data.get("filename", "")),
+                "meta": meta, "created_at": now, "expires_at": expires_at,
+                "max_uses": max_uses, "used_count": 0, "enabled": enabled,
+                "last_used_at": 0,
+            }
+            if idem_key:
+                rec["idempotency_key"] = idem_key
+                rec["idempotency_fingerprint"] = fingerprint
             save_record(rec)
-        if ttl == 0 and max_uses == 0:
-            # 服务层仍允许显式创建永久/不限次分享 (历史链接与订阅场景),
-            # 但必须留痕, 不能"静默造永久"。
+        if ttl == 0 and max_uses == 0 and not expires_at:
             log("warning: permanent/unlimited share created provider=%s type=%s token=%s"
                 % (provider, rtype, rec["token"]))
         log("created provider=%s type=%s token=%s ttl=%s max_uses=%s"
             % (provider, rtype, rec["token"], ttl, max_uses))
-        self._json(201, public_view(rec, now))
+        body = public_view(rec, now)
+        if idem_key:
+            body["idempotent_replay"] = False
+        self._json(201, body)
+
+    def _provider_arg(self, provider: str):
+        """返回错误响应已发送 True / 校验通过 False。"""
+        if not provider:
+            self._err(400, "PROVIDER_REQUIRED", "provider is required",
+                      field="provider")
+            return True
+        if not LABEL_RE.match(provider):
+            self._err(400, "INVALID_PROVIDER", "invalid provider", field="provider")
+            return True
+        return False
 
     # ---------- 管理: 列表 ----------
     def _list(self):
         q = self._qs()
         provider = q.get("provider", "").strip()
-        if not provider:
-            # 不给"默认全部"的余地 —— 那样 A 内核就能看到 B 内核的分享
-            return self._json(400, {"error": "provider is required"})
-        if not LABEL_RE.match(provider):
-            return self._json(400, {"error": "invalid provider"})
+        if self._provider_arg(provider):
+            return
         rtype = q.get("type", "").strip()
         if rtype and rtype not in VALID_TYPES:
-            return self._json(400, {"error": "invalid type"})
+            return self._err(400, "INVALID_TYPE", "invalid type",
+                             allowed=list(VALID_TYPES), field="type")
         now = int(time.time())
         recs = [public_view(r, now) for r in list_records(provider, rtype)]
-        recs.sort(key=lambda r: r.get("created_at", 0), reverse=True)
+        recs.sort(key=lambda r: _safe_int(r.get("created_at", 0)), reverse=True)
         self._json(200, {"provider": provider, "count": len(recs), "shares": recs})
 
     # ---------- 管理: 单条 ----------
     def _get_one(self, token: str):
-        q = self._qs()
-        provider = q.get("provider", "").strip()
-        if not LABEL_RE.match(provider):
-            return self._json(400, {"error": "provider is required"})
-        with share_lock():
-            rec = load_record(provider, token)
+        provider = self._qs().get("provider", "").strip()
+        if self._provider_arg(provider):
+            return
+        rec = load_record(provider, token) if TOKEN_RE.match(token) else None
         if rec is None:
-            return self._json(404, {"error": "not found"})
+            return self._err(404, "NOT_FOUND", "not found")
         self._json(200, public_view(rec, int(time.time())))
 
     # ---------- 管理: 更新 ----------
     def _update(self, token: str):
         data, err = self._read_json()
         if err == "too_large":
-            return self._json(413, {"error": "request body too large", "limit": MAX_BODY})
+            return self._err(413, "REQUEST_TOO_LARGE", "request body too large", limit=MAX_BODY)
         if err or not isinstance(data, dict):
-            return self._json(400, {"error": "invalid json"})
-        q = self._qs()
-        provider = str(data.get("provider", q.get("provider", ""))).strip()
-        if not LABEL_RE.match(provider):
-            return self._json(400, {"error": "provider is required"})
+            return self._err(400, "INVALID_JSON", "invalid json")
+        unknown = sorted(set(data) - UPDATE_FIELDS)
+        if unknown:
+            return self._err(400, "UNKNOWN_FIELD",
+                             "unknown field(s): %s" % ", ".join(unknown),
+                             fields=unknown)
+        provider = data.get("provider", self._qs().get("provider", ""))
+        if not isinstance(provider, str):
+            return self._err(400, "INVALID_PROVIDER", "invalid provider", field="provider")
+        if self._provider_arg(provider.strip()):
+            return
+        provider = provider.strip()
         with share_lock():
-            rec = load_record(provider, token)
+            rec = load_record(provider, token) if TOKEN_RE.match(token) else None
             if rec is None:
-                return self._json(404, {"error": "not found"})
+                return self._err(404, "NOT_FOUND", "not found")
+            updates = {}
+            # 先全量校验再落盘, 任一字段非法都不改记录
+            if "content_encoding" in data:
+                if data["content_encoding"] not in ("utf-8", "base64"):
+                    return self._err(400, "INVALID_CONTENT_ENCODING",
+                                     "invalid content_encoding",
+                                     allowed=["utf-8", "base64"],
+                                     field="content_encoding")
+                updates["content_encoding"] = data["content_encoding"]
             if "content" in data:
                 c = data["content"]
                 if not isinstance(c, str) or not c:
-                    return self._json(400, {"error": "invalid content"})
-                # 上限按**这条记录自己的类型**算, 不是一律 MAX_CONTENT ——
-                # 否则文件分享能创建却更新不了。
-                _lim = MAX_FILE_CONTENT if rec.get("type") == "file" else MAX_CONTENT
-                if len(c.encode("utf-8")) > _lim:
-                    return self._json(413, {"error": "content too large", "limit": _lim})
-                # 标了 base64 就必须真能解码 —— 否则存进去的是一串坏数据,
-                # 而下载方要等到拉取时才拿到 503/空文件, 排查起来毫无线索。
-                if str(data.get("content_encoding", rec.get("content_encoding", "utf-8"))) == "base64":
-                    try:
-                        base64.b64decode(c, validate=True)
-                    except Exception:
-                        return self._json(400, {"error": "content is not valid base64"})
-                rec["content"] = c
-            if "content_type" in data:
-                rec["content_type"] = str(data["content_type"])
-            if "content_encoding" in data:
-                e = str(data["content_encoding"]).strip()
-                if e not in ("utf-8", "base64"):
-                    return self._json(400, {"error": "invalid content_encoding",
-                                            "allowed": ["utf-8", "base64"]})
-                rec["content_encoding"] = e
-            if "filename" in data:
-                rec["filename"] = _clean_filename(data["filename"])
-            if "meta" in data and isinstance(data["meta"], dict):
-                rec["meta"] = data["meta"]
-            if "enabled" in data:
-                rec["enabled"] = bool(data["enabled"])
-            if "max_uses" in data:
-                rec["max_uses"] = max(0, int(data["max_uses"]))
-            # 使用次数也允许管理侧直接设定 —— "重新生成 Token" 时用它把计数
-            # 带过去, 保持与旧实现 (改文件名保留计数) 一致的用户可见行为。
-            if "used_count" in data:
-                rec["used_count"] = max(0, int(data["used_count"]))
-            if "ttl" in data:
-                ttl = max(0, int(data["ttl"]))
-                rec["expires_at"] = (int(time.time()) + ttl) if ttl else 0
-            # 绝对到期时间 (迁移 / 内核「改有效期」用): 与 ttl 相对秒不同,
-            # 可以直接表达一个已过期的时间点。原来是静默忽略这个字段 ——
-            # 内核 xray 的改有效期接口因此看起来成功、实际没改。
-            if "expires_at" in data:
+                    return self._err(400, "INVALID_CONTENT", "invalid content",
+                                     field="content")
+                updates["content"] = c
+            final_content = updates.get("content", rec.get("content", ""))
+            final_enc = updates.get("content_encoding",
+                                    rec.get("content_encoding", "utf-8"))
+            _lim = MAX_FILE_CONTENT if rec.get("type") == "file" else MAX_CONTENT
+            if final_enc == "base64":
                 try:
-                    exp = int(data["expires_at"])
-                except (TypeError, ValueError):
-                    return self._json(400, {"error": "expires_at must be an integer"})
-                if exp < 0:
-                    return self._json(400, {"error": "expires_at must be >= 0"})
-                rec["expires_at"] = exp
+                    raw_len = len(base64.b64decode(final_content, validate=True))
+                except Exception:
+                    return self._err(400, "INVALID_BASE64",
+                                     "content is not valid base64", field="content")
+            else:
+                raw_len = len(final_content.encode("utf-8"))
+            if raw_len > _lim:
+                return self._err(413, "CONTENT_TOO_LARGE", "content too large",
+                                 limit=_lim, field="content")
+            if "content_type" in data:
+                ctype = clean_content_type(data["content_type"])
+                if ctype is None:
+                    return self._err(400, "INVALID_CONTENT_TYPE",
+                                     "invalid content_type", field="content_type")
+                updates["content_type"] = ctype
+            if "filename" in data:
+                if not isinstance(data["filename"], str):
+                    return self._err(400, "INVALID_FILENAME",
+                                     "filename must be a string", field="filename")
+                updates["filename"] = _clean_filename(data["filename"])
+            if "meta" in data:
+                if not isinstance(data["meta"], dict):
+                    return self._err(400, "INVALID_META", "meta must be an object",
+                                     field="meta")
+                if len(json.dumps(data["meta"], ensure_ascii=False).encode()) > MAX_META_BYTES:
+                    return self._err(413, "META_TOO_LARGE", "meta too large",
+                                     limit=MAX_META_BYTES, field="meta")
+                updates["meta"] = data["meta"]
+            if "enabled" in data:
+                if not isinstance(data["enabled"], bool):
+                    return self._err(400, "INVALID_ENABLED",
+                                     "enabled must be a boolean", field="enabled")
+                updates["enabled"] = data["enabled"]
+            for field in ("max_uses", "used_count"):
+                if field in data:
+                    v = _strict_int(data[field])
+                    if v is None or v < 0:
+                        return self._err(400, "INVALID_INTEGER",
+                                         "%s must be an integer >= 0" % field,
+                                         field=field)
+                    updates[field] = v
+            if "ttl" in data:
+                ttl = _strict_int(data["ttl"])
+                if ttl is None or ttl < 0:
+                    return self._err(400, "INVALID_INTEGER",
+                                     "ttl must be an integer >= 0", field="ttl")
+                updates["expires_at"] = (int(time.time()) + ttl) if ttl else 0
+            if "expires_at" in data:
+                exp = _strict_int(data["expires_at"])
+                if exp is None or exp < 0:
+                    return self._err(400, "INVALID_INTEGER",
+                                     "expires_at must be an integer >= 0",
+                                     field="expires_at")
+                updates["expires_at"] = exp
+            rec.update(updates)
             save_record(rec)
         self._json(200, public_view(rec, int(time.time())))
 
     # ---------- 管理: 原子换 token ----------
     def _rotate(self, token: str):
-        """同一个记录原地换 token (原子, 在 share_lock 内完成)。
-
-        content / meta / type / content_type / content_encoding / filename /
-        created_at / expires_at / max_uses / used_count / last_used_at 全部
-        原样保留 —— 旧链接立即可用 404, 新 token 保持原来的 TTL 与次数口径。
-        之前"建新的 + 删旧的"三步配方既要求管理端先读到 content (单条 GET
-        不给 content), 又会在两次调用之间留下两个有效 token。
-        """
-        q = self._qs()
-        provider = q.get("provider", "").strip()
-        if not LABEL_RE.match(provider):
-            return self._json(400, {"error": "provider is required"})
+        provider = self._qs().get("provider", "").strip()
+        if self._provider_arg(provider):
+            return
         with share_lock():
-            rec = load_record(provider, token)
+            rec = load_record(provider, token) if TOKEN_RE.match(token) else None
             if rec is None:
-                return self._json(404, {"error": "not found"})
+                return self._err(404, "NOT_FOUND", "not found")
             new_token = secrets.token_hex(16)
             for _ in range(8):
                 if not any(load_record(p, new_token) is not None
@@ -968,44 +1219,45 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 new_token = secrets.token_hex(16)
             else:
-                return self._json(500, {"error": "could not allocate a new token"})
+                return self._err(500, "TOKEN_ALLOC_FAILED",
+                                 "could not allocate a new token")
             new_rec = dict(rec)
             new_rec["token"] = new_token
+            # 幂等键不随 rotate 迁移, 否则重放旧创建会拿到新 token 记录
+            new_rec.pop("idempotency_key", None)
+            new_rec.pop("idempotency_fingerprint", None)
             try:
                 save_record(new_rec)
             except OSError as e:
-                return self._json(500, {"error": "rotate failed: %s" % e})
+                return self._err(500, "ROTATE_FAILED", "rotate failed: %s" % e)
             try:
                 deleted = delete_record(provider, token)
-            except OSError as e:
-                deleted = False
-                err = e
-            else:
                 err = None
+            except OSError as e:
+                deleted, err = False, e
             if not deleted:
-                # 回滚新记录, 保持旧 token 仍有效 (不能出现两个都失效/两个都有效).
                 try:
                     delete_record(provider, new_token)
                 except OSError:
                     pass
                 detail = str(err) if err else "old token disappeared"
-                return self._json(500, {"error": "rotate failed: %s" % detail})
+                return self._err(500, "ROTATE_FAILED",
+                                 "rotate failed: %s" % detail)
         log("rotated provider=%s token=%s -> %s"
-            % (provider, token[:8] + "..", new_token[:8] + ".."))
+            % (provider, token[:6] + "..", new_token[:6] + ".."))
         body = public_view(new_rec, int(time.time()))
         body["rotated_from"] = token
         self._json(200, body)
 
     # ---------- 管理: 删除 ----------
     def _delete(self, token: str):
-        q = self._qs()
-        provider = q.get("provider", "").strip()
-        if not LABEL_RE.match(provider):
-            return self._json(400, {"error": "provider is required"})
+        provider = self._qs().get("provider", "").strip()
+        if self._provider_arg(provider):
+            return
         with share_lock():
-            ok = delete_record(provider, token)
+            ok = delete_record(provider, token) if TOKEN_RE.match(token) else False
         if not ok:
-            return self._json(404, {"error": "not found"})
+            return self._err(404, "NOT_FOUND", "not found")
         log("deleted provider=%s token=%s" % (provider, token))
         self._json(200, {"deleted": token, "provider": provider})
 
@@ -1018,45 +1270,47 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/health":
             return self._health()
         if path == "/api/v1/shares":
-            if not self._admin_ok():
-                return self._json(401, {"error": "unauthorized"})
+            if not self._require_admin():
+                return
             return self._list()
         m = re.match(r"^/api/v1/shares/([^/]+)$", path)
         if m:
-            if not self._admin_ok():
-                return self._json(401, {"error": "unauthorized"})
+            if not self._require_admin():
+                return
             return self._get_one(m.group(1))
         if path.startswith("/share/"):
             return self._serve_share(path[len("/share/"):])
+        if path.startswith("/api/"):
+            return self._err(404, "NOT_FOUND", "not found")
         return self._send(404, b"not found\n")
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
         if path == "/api/v1/shares":
-            if not self._admin_ok():
-                return self._json(401, {"error": "unauthorized"})
+            if not self._require_admin():
+                return
             return self._create()
         m = re.match(r"^/api/v1/shares/([^/]+)/rotate$", path)
         if m:
-            if not self._admin_ok():
-                return self._json(401, {"error": "unauthorized"})
+            if not self._require_admin():
+                return
             return self._rotate(m.group(1))
-        return self._send(404, b"not found\n")
+        return self._err(404, "NOT_FOUND", "not found")
 
     def do_PUT(self):
         m = re.match(r"^/api/v1/shares/([^/]+)$", self.path.split("?", 1)[0])
         if not m:
-            return self._send(404, b"not found\n")
-        if not self._admin_ok():
-            return self._json(401, {"error": "unauthorized"})
+            return self._err(404, "NOT_FOUND", "not found")
+        if not self._require_admin():
+            return
         return self._update(m.group(1))
 
     def do_DELETE(self):
         m = re.match(r"^/api/v1/shares/([^/]+)$", self.path.split("?", 1)[0])
         if not m:
-            return self._send(404, b"not found\n")
-        if not self._admin_ok():
-            return self._json(401, {"error": "unauthorized"})
+            return self._err(404, "NOT_FOUND", "not found")
+        if not self._require_admin():
+            return
         return self._delete(m.group(1))
 
 
@@ -1067,14 +1321,27 @@ class _TLSMixin:
     """在工作线程里完成 TLS 握手，避免慢握手卡住 accept 循环。"""
     ssl_ctx = None
     handshake_timeout = 10.0
+    _conn_sem = threading.BoundedSemaphore(64)
 
     def process_request_thread(self, request, client_address):
+        if not self._conn_sem.acquire(timeout=5):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        try:
+            self._process_request_thread_inner(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+    def _process_request_thread_inner(self, request, client_address):
         if self.ssl_ctx is not None:
             try:
                 request.settimeout(self.handshake_timeout)
                 request = self.ssl_ctx.wrap_socket(request, server_side=True)
                 # 恢复阻塞语义：握手超时只用于握手阶段，不改变原有请求超时行为。
-                request.settimeout(None)
+                request.settimeout(30)
             except (ssl.SSLError, OSError, TimeoutError):
                 try:
                     request.close()
@@ -1155,6 +1422,10 @@ def main() -> int:
         print(n)
         return 0
 
+    if PUBLIC_BASE_ERROR:
+        log("SHARE_PUBLIC_BASE 配置错误: %s (收到 %r); 拒绝启动, 不生成坏链接"
+            % (PUBLIC_BASE_ERROR, PUBLIC_BASE_RAW))
+        return 1
     mode = (TLS_MODE or "auto").strip().lower() or "auto"
     cert = args.tls_cert or TLS_CERT
     key = args.tls_key or TLS_KEY
