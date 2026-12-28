@@ -22,6 +22,17 @@
 本服务**自己**也有一个面板（`panel.sh`），管的是整个服务：
 看得到全部 provider、能装/升级/卸载服务本身。两者职责不同，不要混。
 
+## 一键安装
+
+一条命令即可（无服务端/客户端角色概念）：
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Share-Service/main/install.sh)
+```
+
+本地已克隆时 `bash install.sh`（幂等）；状态/升级/卸载等次要命令见下文。
+给 AI Agent / 其他项目的接入约定见 [AGENT.md](AGENT.md)。
+
 ## 边界（硬边界，不接受商量）
 
 | 公共服务负责 | 内核自己负责 |
