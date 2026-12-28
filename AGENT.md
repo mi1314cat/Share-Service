@@ -10,7 +10,7 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/mi1314cat/Share-Service/main/install.sh)
 ```
 
-本地已克隆时 `bash install.sh`（幂等）；`--check` 只看状态，`upgrade` 只刷新代码，`uninstall [--force|--purge]` 卸载。
+默认程序根 `/root/catmi/share`、数据 `/root/catmi/share/data`（旧 `/opt/proxy-share-service`+`/var/lib/proxy-share-service` 自动迁移+软链兼容，env/密钥 `/etc/proxy-share-service`、unit `/etc/systemd/system`、命令 `/usr/local/bin/proxy-share-service`；`PSS_INSTALL_DIR`/`PSS_DATA_DIR` 可覆盖）。本地已克隆时 `bash install.sh`（幂等）；`--check` 只看状态，`upgrade` 只刷新代码，`uninstall [--force|--purge]` 卸载。
 
 ## 非交互调用约定
 

@@ -64,13 +64,19 @@ SERVICE="${PSS_SERVICE:-proxy-share-service}"
 ETC="${PSS_ETC_DIR:-/etc/$SERVICE}"
 ENV_FILE=$ETC/env
 TOKEN_FILE=$ETC/admin.token
-DATA_DIR="${PSS_DATA_DIR:-/var/lib/$SERVICE}"
-INSTALL_DIR="${PSS_INSTALL_DIR:-/opt/$SERVICE}"
+INSTALL_DIR="${PSS_INSTALL_DIR:-/root/catmi/share}"
+DATA_DIR="${PSS_DATA_DIR:-$INSTALL_DIR/data}"
 UNIT="${PSS_UNIT_FILE:-/etc/systemd/system/$SERVICE.service}"
 PORT_FILE="${PSS_PORT_FILE:-/run/$SERVICE/port}"
 FALLBACK_PORT="${PSS_PORT:-9443}"
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+# 从已安装目录直接跑面板时数据/程序根跟随本目录（旧 /opt 软链或
+# 隔离目录都认），显式 env 覆盖优先；统一根默认 /root/catmi/share。
+if [[ -z "${PSS_INSTALL_DIR:-}" && -f "$SELF_DIR/share_service.py" ]]; then
+    INSTALL_DIR="$(readlink -f "$SELF_DIR")"
+    [[ -z "${PSS_DATA_DIR:-}" ]] && DATA_DIR="$INSTALL_DIR/data"
+fi
 
 # ★ HTTP 状态码的传递通道。必须**在顶层**创建:
 #   api() 是 `out=$(api ...)` 调用的, 跑在子 shell 里 —— 在里面创建的临时

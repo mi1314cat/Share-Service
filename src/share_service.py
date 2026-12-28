@@ -77,7 +77,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 API_VERSION = 1
 
 
@@ -103,7 +103,16 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 
 
 # ---- 配置 (全部来自环境变量; 安装器写 /etc/proxy-share-service/env) ----
-DATA_DIR = os.environ.get("SHARE_DATA_DIR", "/var/lib/proxy-share-service")
+def _default_data_dir():
+    # 统一根 /root/catmi/share/data；未迁移旧机直跑仍认旧数据目录
+    new = "/root/catmi/share/data"
+    old = "/var/lib/proxy-share-service"
+    if os.path.isdir(new) or not os.path.isdir(old):
+        return new
+    return old
+
+
+DATA_DIR = os.environ.get("SHARE_DATA_DIR") or _default_data_dir()
 PORT = _env_int("SHARE_PORT", 9443, 1, 65535)
 # 对外可达地址, 只用于拼分享 URL 给调用方看。留空则健康检查里返回相对路径。
 PUBLIC_BASE_RAW = os.environ.get("SHARE_PUBLIC_BASE", "").strip()

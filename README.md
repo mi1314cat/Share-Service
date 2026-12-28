@@ -1,6 +1,6 @@
 # proxy-share-service
 
-当前版本 **1.5.3**（仓库根目录 `VERSION` 文件，与 `src/share_service.py` 的 `VERSION` 常量保持一致；`/api/v1/health` 亦回报该版本）。
+当前版本 **1.5.4**（仓库根目录 `VERSION` 文件，与 `src/share_service.py` 的 `VERSION` 常量保持一致；`/api/v1/health` 亦回报该版本）。
 
 一个**公共的分享链接服务**：只管"怎么存、怎么发 Token、怎么限制时间和次数、怎么访问"。
 
@@ -217,7 +217,7 @@ DELETE /api/v1/shares/<token>?provider=…   删除（必须带 provider）
 POST   /api/v1/shares/<token>/rotate?provider=…  原子换 token（保留 content/meta/有效期/次数）
 ```
 
-数据目录（默认 `/var/lib/proxy-share-service`）与 `shares/<provider>/` 在安装/启动时
+程序根默认 `/root/catmi/share`、数据目录默认 `/root/catmi/share/data`（旧 `/opt/proxy-share-service`、`/var/lib/proxy-share-service` 自动迁移并留软链兼容；env/密钥仍 `/etc/proxy-share-service`，unit 仍 `/etc/systemd/system`，命令软链 `/usr/local/bin/proxy-share-service`）与 `shares/<provider>/` 在安装/启动时
 幂等收紧为 `0700`，记录文件 `0600`；日志里 32hex token 统一脱敏为前 6 位 + `..`。
 `rotate` 在锁内新建同内容的新 token 并删除旧记录，旧链接立即 404，`content_sha256` /
 `expires_at` / `max_uses` / `used_count` / `meta` 不变。
@@ -270,7 +270,7 @@ POST   /api/v1/shares/<token>/rotate?provider=…  原子换 token（保留 cont
 ## 数据
 
 ```
-/var/lib/proxy-share-service/
+/root/catmi/share/data/   （旧 /var/lib/proxy-share-service 软链兼容）
 ├── .share.lock
 └── shares/
     ├── mihomo/<token>.json

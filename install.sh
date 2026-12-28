@@ -31,6 +31,12 @@
 #   PSS_TLS_MODE=auto|off|require  默认 auto: 配了 cert+key 就启用原生 TLS
 #   PSS_PUBLIC_BASE=URL  分享链接的对外前缀 (如 https://share.example.com)
 #   PSS_BIND=ADDR        监听地址，默认 ::（双栈）；反代场景可设 127.0.0.1
+#   PSS_INSTALL_DIR=目录 程序根，默认 /root/catmi/share（统一根；旧
+#                        /opt/proxy-share-service 自动迁移+软链兼容）
+#   PSS_DATA_DIR=目录    数据根，默认 $PSS_INSTALL_DIR/data（旧
+#                        /var/lib/proxy-share-service 自动迁移+软链）
+#                        env/密钥仍 /etc/proxy-share-service，unit 仍
+#                        /etc/systemd/system，命令软链 /usr/local/bin
 #   PSS_TRUST_PROXY=1    只有部署在受信反代后才开启 X-Forwarded-Proto 信任
 # 注意: 内核 share_client 当前走 http://127.0.0.1:<port> 管理 API；启用原生
 #       TLS 前请先升级调用方，或优先用 Nginx 在 443 终止 TLS 并反代到 HTTP 回环。
@@ -41,8 +47,16 @@ SERVICE="${PSS_SERVICE:-proxy-share-service}"
 ETC="${PSS_ETC_DIR:-/etc/$SERVICE}"
 ENV_FILE=$ETC/env
 TOKEN_FILE=$ETC/admin.token
-DATA_DIR="${PSS_DATA_DIR:-/var/lib/$SERVICE}"
-INSTALL_DIR="${PSS_INSTALL_DIR:-/opt/$SERVICE}"
+# 统一根 /root/catmi/share。显式覆盖保留；仅默认根（或显式
+# PSS_MIGRATE_FROM/PSS_DATA_MIGRATE_FROM）才迁移旧路径，隔离安装
+# （PSS_INSTALL_DIR=/tmp/...）绝不搬动/劫持现网旧目录。
+INSTALL_DIR_EXPLICIT=0; [[ -n "${PSS_INSTALL_DIR:-}" ]] && INSTALL_DIR_EXPLICIT=1
+DATA_DIR_EXPLICIT=0; [[ -n "${PSS_DATA_DIR:-}" ]] && DATA_DIR_EXPLICIT=1
+INSTALL_DIR="${PSS_INSTALL_DIR:-/root/catmi/share}"
+DATA_DIR="${PSS_DATA_DIR:-$INSTALL_DIR/data}"
+OLD_INSTALL_DIR="${PSS_MIGRATE_FROM:-/opt/$SERVICE}"
+OLD_DATA_DIR="${PSS_DATA_MIGRATE_FROM:-/var/lib/$SERVICE}"
+MIGRATED=0
 UNIT="${PSS_UNIT_FILE:-/etc/systemd/system/$SERVICE.service}"
 PORT_FILE="${PSS_PORT_FILE:-/run/$SERVICE/port}"
 PREFERRED_PORT="${PSS_PORT:-9443}"
@@ -62,6 +76,65 @@ err(){ _c 31 "  ✗ $1"; }
 dim(){ _c 90 "    $1"; }
 
 need_root(){ [[ "${EUID:-$(id -u)}" -eq 0 ]] || { err "需要 root"; exit 1; }; }
+
+# /root 默认 0700：非 root 调用方（PCC/各内核面板）要能穿到
+# /root/catmi/share/panel.sh。只加 o+x（711 穿透、不可列目录），
+# 数据/env/密钥目录本身仍 0700/0600。
+ensure_traverse(){
+    local d="$1"
+    while [[ "$d" == /root || "$d" == /root/* ]]; do
+        chmod o+x "$d" 2>/dev/null || true
+        [[ "$d" == /root ]] && break
+        d="$(dirname "$d")"
+    done
+}
+# 旧路径 -> 新路径：整目录 mv + 旧处留软链兼容。两边都有内容时
+# 不自动合并（防数据丢失），只告警。返回 0=已迁移/已兼容。
+migrate_dir(){ # <old> <new> <label>
+    local old="$1" new="$2" label="$3"
+    [[ "$old" != "$new" ]] || return 0
+    if [[ -L "$old" ]]; then
+        [[ "$(readlink -f "$old" 2>/dev/null)" == "$(readlink -f "$new" 2>/dev/null)" ]] && return 0
+        warn "旧${label} $old 是指向别处的软链，未动它"; return 0
+    fi
+    if [[ -d "$old" ]]; then
+        if [[ -e "$new" && -n "$(ls -A "$new" 2>/dev/null)" ]]; then
+            warn "旧${label} $old 与新 $new 同时存在且新目录非空，不自动合并；本次用 $new，旧数据请人工核对"
+            return 0
+        fi
+        mkdir -p "$(dirname "$new")" || return 1
+        rmdir "$new" 2>/dev/null || true
+        ok "迁移旧${label}: $old -> $new（旧路径留软链兼容）"
+        mv "$old" "$new" || { err "迁移失败: $old -> $new"; return 1; }
+        ln -s "$new" "$old" 2>/dev/null || warn "旧路径软链创建失败: $old"
+        MIGRATED=1
+    elif [[ -d "$new" && ! -e "$old" && -w "$(dirname "$old")" ]]; then
+        ln -s "$new" "$old" 2>/dev/null || true
+    fi
+    return 0
+}
+migrate_legacy(){
+    if [[ "$INSTALL_DIR_EXPLICIT" == 0 || -n "${PSS_MIGRATE_FROM:-}" ]]; then
+        migrate_dir "$OLD_INSTALL_DIR" "$INSTALL_DIR" "程序目录" || return 1
+    fi
+    if [[ "$DATA_DIR_EXPLICIT" == 0 || -n "${PSS_DATA_MIGRATE_FROM:-}" ]]; then
+        # 数据在程序目录内：先迁程序再迁数据，顺序不可反
+        migrate_dir "$OLD_DATA_DIR" "$DATA_DIR" "数据目录" || return 1
+    fi
+    ensure_traverse "$(dirname "$INSTALL_DIR")"
+    return 0
+}
+# 命令软链 /usr/local/bin/proxy-share-service -> panel.sh；
+# 隔离安装不抢现网已指向别处的软链。
+link_command(){
+    local link=/usr/local/bin/$SERVICE
+    [[ -w /usr/local/bin ]] || return 0
+    if [[ ! -e "$link" && ! -L "$link" ]] \
+       || [[ "$(readlink -f "$link" 2>/dev/null)" == "$INSTALL_DIR/panel.sh" ]] \
+       || [[ "$INSTALL_DIR_EXPLICIT" == 0 ]]; then
+        ln -sf "$INSTALL_DIR/panel.sh" "$link" 2>/dev/null || true
+    fi
+}
 
 # 下载：先尊重现有代理变量，失败再直连重试。家里 TUN/旧客户端留下的
 # http_proxy 指向已失效端口时，一键不能因此装不上（SB 实锤同类问题）。
@@ -315,6 +388,7 @@ fetch_aux() {
 # ---------------------------------------------------------------- 安装
 do_install() {
     echo "════ 安装 $SERVICE ════"
+    migrate_legacy || return 1
     # 显式请求的配置与现有 env 不同才算变更 (含 --bind/--trust-proxy,
     # 以前单独改这两项会被幂等逻辑吞掉, 误以为已生效)
     local tls_change=0 _k _req _old
@@ -337,7 +411,7 @@ do_install() {
     #   所以**只要服务在跑且健康, 就绝不重装、不改端口、不碰数据**。
     if svc_installed; then
         local h; h=$(health_json)
-        if [[ -n "$h" && "$h" == *'"status"'* ]] && (( tls_change == 0 )); then
+        if [[ -n "$h" && "$h" == *'"status"'* ]] && (( tls_change == 0 )) && (( MIGRATED == 0 )); then
             # 服务不动，但补齐/刷新 panel.sh + install.sh（旧一键没装面板，
             # PCC 与用户菜单都靠它）；拉不到只告警，不影响已运行服务。
             if fetch_aux; then
@@ -349,6 +423,7 @@ do_install() {
             # 旧代码且不重启，用户以为升级了其实没有（SB 同类实锤）。
             # 拉一份新代码比对：不同就走 upgrade（保端口/数据/密钥并重启，
             # 健康失败自动回滚）；拉不到才纯复用并明说。
+            link_command; ensure_traverse "$(dirname "$INSTALL_DIR")"
             local _utmp; _utmp=$(mktemp -d)
             if fetch_src "$_utmp" && ! cmp -s "$_utmp/share_service.py" "$INSTALL_DIR/share_service.py"; then
                 rm -rf "$_utmp"
@@ -363,7 +438,9 @@ do_install() {
             dim "（内核侧只需读取 $ENV_FILE 里的 SHARE_PORT 即可接入）"
             return 0
         fi
-        if (( tls_change == 1 )); then
+        if (( MIGRATED == 1 )); then
+            warn "已迁移到统一根 $INSTALL_DIR —— 将更新 env/unit 路径并重启（端口/数据/密钥保持不变）"
+        elif (( tls_change == 1 )); then
             warn "检测到配置变更请求 (TLS/公开地址/绑定/反代信任) —— 将更新 env 并重启（端口与数据保持不变）"
         else
             warn "已安装但健康检查未通过 —— 将修复 (端口与数据保持不变)"
@@ -570,7 +647,8 @@ RestartSec=3
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
-ProtectHome=yes
+ProtectHome=read-only
+ReadWritePaths=-$DATA_DIR
 
 [Install]
 WantedBy=multi-user.target
@@ -598,6 +676,7 @@ EOF
         return 1
     fi
 
+    link_command; ensure_traverse "$(dirname "$INSTALL_DIR")"
     echo
     echo "  内核侧接入方式 (以 M 为例):"
     printf '    端口     : 读 %s 的 SHARE_PORT\n' "$ENV_FILE"
@@ -617,6 +696,11 @@ EOF
 # 所以升级必须显式: 只换代码, 端口/数据/密钥/env 一律不动。
 do_upgrade() {
     echo "════ 升级 $SERVICE ════"
+    migrate_legacy || return 1
+    if (( MIGRATED == 1 )); then
+        warn "已迁移到统一根 $INSTALL_DIR —— 走完整安装刷新 env/unit 路径（端口/数据/密钥不变）"
+        do_install; return $?
+    fi
     svc_installed || { err "还没安装 —— 先跑: bash install.sh"; return 1; }
 
     local before="" after="" tmp
@@ -632,6 +716,7 @@ do_upgrade() {
     if cmp -s "$tmp/share_service.py" "$INSTALL_DIR/share_service.py" 2>/dev/null; then
         fetch_aux && ok "面板已就位 $INSTALL_DIR/panel.sh" \
             || warn "panel.sh/install.sh 刷新失败（服务本身不受影响）"
+        link_command
         ok "已是最新 (版本 ${before:-?}), 服务未做任何改动"
         rm -rf "$tmp"; return 0
     fi
@@ -700,6 +785,18 @@ do_uninstall() {
     systemctl disable "$SERVICE" 2>/dev/null
     rm -f "$UNIT"
     systemctl daemon-reload 2>/dev/null
+    # 只删指向本安装的命令/旧路径兼容软链，不动别处的
+    local _link=/usr/local/bin/$SERVICE
+    if [[ -L "$_link" && "$(readlink -f "$_link" 2>/dev/null)" == "$INSTALL_DIR/panel.sh" ]]; then
+        rm -f "$_link"
+    fi
+    for _old in "$OLD_INSTALL_DIR" "$OLD_DATA_DIR"; do
+        if [[ -L "$_old" ]]; then
+            case "$(readlink -f "$_old" 2>/dev/null)" in
+                "$INSTALL_DIR"|"$DATA_DIR") rm -f "$_old" ;;
+            esac
+        fi
+    done
     ok "服务已移除"
 
     if (( purge == 1 )); then
