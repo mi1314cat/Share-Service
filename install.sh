@@ -241,6 +241,41 @@ fetch_src() { # <目标目录>
     return 1
 }
 
+# 面板与安装器本体也要落到 $INSTALL_DIR：一键新装后用户靠 panel.sh 进菜单，
+# PCC 也固定调用 $INSTALL_DIR/panel.sh；panel 的 install/upgrade/uninstall
+# 又靠同目录 install.sh。只装 share_service.py 会让三者全部找不到文件。
+# 原子替换（tmp+mv），避免覆盖正在运行的 install.sh 本体。
+fetch_aux() {
+    local self_dir src f tmp
+    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    src="${PSS_SRC_DIR:-$self_dir}"
+    mkdir -p "$INSTALL_DIR" || return 1
+    for f in panel.sh install.sh; do
+        tmp="$INSTALL_DIR/.$f.tmp.$$"
+        if [[ -f "$src/$f" && "$src" != "$INSTALL_DIR" ]]; then
+            cp -f "$src/$f" "$tmp" || { rm -f "$tmp"; return 1; }
+        elif [[ "$src" == "$INSTALL_DIR" && -f "$INSTALL_DIR/$f" && -z "${PSS_SRC_DIR:-}" ]]; then
+            # 从已安装目录运行（如 panel 调 upgrade）：本地没有更新源，
+            # 尝试远端刷新，拉不到就保留现有文件不算失败。
+            if command -v curl >/dev/null 2>&1; then
+                curl -fsSL --max-time 30 "$REPO_RAW/$f" -o "$tmp" 2>/dev/null || { rm -f "$tmp"; continue; }
+            elif command -v wget >/dev/null 2>&1; then
+                wget -qO "$tmp" --timeout=30 "$REPO_RAW/$f" 2>/dev/null || { rm -f "$tmp"; continue; }
+            else
+                continue
+            fi
+        elif command -v curl >/dev/null 2>&1; then
+            curl -fsSL --max-time 30 "$REPO_RAW/$f" -o "$tmp" || { rm -f "$tmp"; return 1; }
+        elif command -v wget >/dev/null 2>&1; then
+            wget -qO "$tmp" --timeout=30 "$REPO_RAW/$f" || { rm -f "$tmp"; return 1; }
+        else
+            return 1
+        fi
+        chmod 755 "$tmp" && mv -f "$tmp" "$INSTALL_DIR/$f" || { rm -f "$tmp"; return 1; }
+    done
+    return 0
+}
+
 # ---------------------------------------------------------------- 安装
 do_install() {
     echo "════ 安装 $SERVICE ════"
@@ -267,6 +302,13 @@ do_install() {
     if svc_installed; then
         local h; h=$(health_json)
         if [[ -n "$h" && "$h" == *'"status"'* ]] && (( tls_change == 0 )); then
+            # 服务不动，但补齐/刷新 panel.sh + install.sh（旧一键没装面板，
+            # PCC 与用户菜单都靠它）；拉不到只告警，不影响已运行服务。
+            if fetch_aux; then
+                ok "面板已就位 $INSTALL_DIR/panel.sh"
+            else
+                warn "panel.sh/install.sh 刷新失败（服务本身不受影响）"
+            fi
             ok "已存在且运行正常 —— 直接复用, 未做任何改动"
             local p; p=$(current_port)
             printf '  端口: %s\n' "$p"
@@ -339,6 +381,11 @@ do_install() {
     chmod 755 "$INSTALL_DIR/share_service.py"
     ok "服务代码已就位 $INSTALL_DIR/share_service.py"
     dim "版本: $(grep -m1 '^VERSION' "$INSTALL_DIR/share_service.py" | cut -d'"' -f2)"
+    if fetch_aux; then
+        ok "面板已就位 $INSTALL_DIR/panel.sh（bash $INSTALL_DIR/panel.sh 进菜单）"
+    else
+        warn "panel.sh/install.sh 拉取失败（服务可运行，但菜单/PCC 状态不可用）"
+    fi
 
     # ---- TLS（可选）----
     # 修复/重装时默认继承已有 env 里的 TLS 配置，不能因为一次 repair 把 HTTPS 抹掉。
@@ -522,7 +569,9 @@ do_upgrade() {
     after=$(grep -m1 '^VERSION' "$tmp/share_service.py" | cut -d'"' -f2)
 
     if cmp -s "$tmp/share_service.py" "$INSTALL_DIR/share_service.py" 2>/dev/null; then
-        ok "已是最新 (版本 ${before:-?}), 未做任何改动"
+        fetch_aux && ok "面板已就位 $INSTALL_DIR/panel.sh" \
+            || warn "panel.sh/install.sh 刷新失败（服务本身不受影响）"
+        ok "已是最新 (版本 ${before:-?}), 服务未做任何改动"
         rm -rf "$tmp"; return 0
     fi
     # 升级前留 .bak, 健康检查失败自动回滚旧版
@@ -534,6 +583,8 @@ do_upgrade() {
     mv -f "$INSTALL_DIR/share_service.py.new" "$INSTALL_DIR/share_service.py"
     rm -rf "$tmp"
     ok "代码已更新: ${before:-?} -> ${after:-?}"
+    fetch_aux && ok "面板已就位 $INSTALL_DIR/panel.sh" \
+        || warn "panel.sh/install.sh 刷新失败（服务本身不受影响）"
     dim "端口/数据/管理密钥/env 均未改动"
 
     systemctl restart "$SERVICE" >/dev/null 2>&1
