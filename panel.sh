@@ -526,8 +526,9 @@ cmd_del() {
     health_ok || die_down "服务不可达"
     local out rc; out=$(api_or_die DELETE "/api/v1/shares/$tok?provider=$PROVIDER"); rc=$?
     (( rc == 0 )) || exit "$rc"
-    # 回读确认: 静默失败在旧实现里踩过
-    api GET "/api/v1/shares/$tok?provider=$PROVIDER" >/dev/null
+    # 回读确认: 静默失败在旧实现里踩过。404 是预期结果，别把
+    # _api_exec 的错误提示打出来吓用户（状态码走 API_TMP 不受影响）。
+    api GET "/api/v1/shares/$tok?provider=$PROVIDER" >/dev/null 2>/dev/null
     [[ "$(api_code)" == "404" ]] || { err "删除未生效 (记录仍在)"; exit 1; }
     (( WANT_JSON )) && { printf '%s' "${out:-{\"deleted\":true}}"; echo; return 0; }
     ok "已删除 $tok"
@@ -741,7 +742,7 @@ cmd_service() { # <install|uninstall|...>
 }
 
 cmd_logs() {
-    local n="${POS[0]:-40}"
+    local n="${1:-${POS[0]:-40}}"
     [[ "$n" =~ ^[0-9]+$ ]] || die_usage "行数必须是数字"
     journalctl -u "$SERVICE" -n "$n" --no-pager 2>/dev/null || die_down "读不到日志"
 }
@@ -750,6 +751,12 @@ cmd_logs() {
 interactive() {
     [[ -t 0 && -t 1 ]] || die_usage "非交互环境 —— 请用子命令 (bash panel.sh --help)"
     while true; do
+        # 每轮重置子命令全局状态：上一项的 token/provider/TTL 不能串到下一项
+        # （否则先查看单条再看日志会把 token 当行数报错退出，先查看再列出
+        # 会只列上一个 provider）。
+        PROVIDER=""; FILE=""; TYPE="node"; TAG=""; TTL=""; MAXUSES=""; TOK=""
+        EXPIRES=""; WANT_JSON=0; NAME=""; CTYPE=""; OUT=""; BINARY=0
+        ENABLED=""; USEDCOUNT=""; N=""; DRYRUN=0; FORCE=0; PURGE=0; POS=()
         title "════ $SERVICE 管理面板 ════"
         cmd_status >&2
         printf '\n%s1)%s 列出全部分享      %s2)%s 查看单条\n' "$C_T" "$C_R" "$C_T" "$C_R" >&2
