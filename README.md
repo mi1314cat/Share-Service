@@ -1,6 +1,6 @@
 # proxy-share-service
 
-当前版本 **1.5.2**（仓库根目录 `VERSION` 文件，与 `src/share_service.py` 的 `VERSION` 常量保持一致；`/api/v1/health` 亦回报该版本）。
+当前版本 **1.5.3**（仓库根目录 `VERSION` 文件，与 `src/share_service.py` 的 `VERSION` 常量保持一致；`/api/v1/health` 亦回报该版本）。
 
 一个**公共的分享链接服务**：只管"怎么存、怎么发 Token、怎么限制时间和次数、怎么访问"。
 
@@ -328,9 +328,9 @@ VpnService，表现为节点测速正常但流量不进代理。
 
 - `?platform=android`：手机用。面板展示手机链接时应把参数拼好。
 - `?platform=desktop`（默认）：Windows/Linux/macOS 用。
-- 两平台都不写 `override_android_vpn`：官方语义是把另一个 Android VPN
-  当上游网卡，图形客户端里 sing-box 自己就是 VPN，不适用；内容残留
-  也摘除。`auto_detect_interface` 保持 true。
+- `platform=android` 写 `override_android_vpn=true`（与 SB 局域网分发
+  对齐，更新前手机直连实测可用配置）；desktop 摘除（非 Android 内核
+  写了会 FATAL）。`auto_detect_interface` 保持 true。
 - 内容是 sing-box JSON（单节点 `{outbounds:[…]}`、全量聚合、完整客户端
   配置都行）时注入：TUN 入站（不写 `stack`）、sniff + hijack-dns 排到
   `ip_is_private` 之前、缺失时补 direct/DNS（境外 DoH 走隧道防泄露，

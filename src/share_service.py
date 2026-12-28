@@ -77,7 +77,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 API_VERSION = 1
 
 
@@ -828,9 +828,9 @@ def start_cleaner() -> None:
 # 语义与 SB 客户端局域网分发 (sub_server.py /sub/<token>/tun) 对齐:
 #   * tun 入站不写 stack (省略=system; mixed 需要 gVisor, 多数手机
 #     内核没编; stack 字段本身新版已废弃)
-#   * 永不写 override_android_vpn (含 android): 官方语义是把另一个
-#     Android VPN 当上游网卡, 图形客户端里 sing-box 自己就是 VPN,
-#     不适用; 内容里残留也摘除。auto_detect_interface 保持 true
+#   * android 写 override_android_vpn=true (与 SB 分发对齐, 更新前
+#     手机实测可用配置); desktop 摘除 (非 Android 内核会 FATAL)。
+#     auto_detect_interface 保持 true
 #   * hijack-dns 排到 ip_is_private 之前 (TUN 的 DNS 地址在私有段,
 #     顺序反了 DNS 查询被当内网直连, 图标出来但完全打不开网页)
 #   * DNS 上游 detour 走代理隧道 (防泄露 + 解析结果与出口匹配),
@@ -1019,10 +1019,13 @@ def make_tun_variant(raw: bytes, platform: str = "desktop") -> bytes:
     route["rules"] = sniff[:1] + hijack + rest
 
     route["auto_detect_interface"] = True
-    # override_android_vpn 永不写: 官方语义是接受另一个 Android VPN
-    # 作上游网卡; SFA 图形客户端里 sing-box 自己就是 VPN, 不适用
-    # (且平台监视器路径该字段不生效)。残留一律摘除, 与 SB 对齐。
-    route.pop("override_android_vpn", None)
+    # android 必须 override_android_vpn=true: 与 SB 局域网分发对齐,
+    # 这是更新前手机直连实测可用的配置, 删除后只剩 CDN 节点能连。
+    # desktop 摘除, 非 Android 内核写了会 FATAL。
+    if platform == "android":
+        route["override_android_vpn"] = True
+    else:
+        route.pop("override_android_vpn", None)
 
     # ---- DNS ----
     dns = cfg.get("dns")

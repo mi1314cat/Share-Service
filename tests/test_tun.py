@@ -54,7 +54,7 @@ class TransformTests(unittest.TestCase):
         cfg = self.tun(SINGLE, "android")
         self.assertEqual(cfg["inbounds"][0]["type"], "tun")
         self.assertNotIn("stack", cfg["inbounds"][0])
-        self.assertNotIn("override_android_vpn", cfg["route"])
+        self.assertTrue(cfg["route"]["override_android_vpn"])
         self.assertTrue(cfg["route"]["auto_detect_interface"])
         self.assertEqual(cfg["route"]["final"], "ss01")
         self.assertIn("direct", [o["tag"] for o in cfg["outbounds"]])
@@ -166,7 +166,7 @@ class HttpTunTests(unittest.TestCase):
             "GET", f"/share/{tok}/tun?platform=android", admin=False)
         self.assertEqual(st, 200)
         self.assertEqual(int(hdrs["Content-Length"]), len(raw))
-        self.assertNotIn("override_android_vpn", cfg["route"])
+        self.assertTrue(cfg["route"]["override_android_vpn"])
         self.assertEqual(self.used(tok), 1)      # 与原链接同一计数
         # 原链接仍原样下发, 且共用剩余额度
         st, plain, _, _ = self.req("GET", f"/share/{tok}", admin=False)
