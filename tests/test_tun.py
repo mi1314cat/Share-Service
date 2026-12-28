@@ -174,7 +174,7 @@ class HttpTunTests(unittest.TestCase):
         self.assertNotIn("inbounds", plain)
         self.assertEqual(self.used(tok), 2)
         st, _, _, _ = self.req("GET", f"/share/{tok}/tun", admin=False)
-        self.assertEqual(st, 410)                # 用尽语义一致
+        self.assertEqual(st, 404)                # 用尽语义一致
 
     def test_tun_default_desktop_and_bad_platform_free(self):
         rec = self.create(SINGLE)

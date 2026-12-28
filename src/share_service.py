@@ -77,7 +77,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 API_VERSION = 1
 
 # ---- 配置 (全部来自环境变量; 安装器写 /etc/proxy-share-service/env) ----
@@ -127,6 +127,9 @@ PORT_SCAN_RANGE = int(os.environ.get("SHARE_PORT_SCAN", "200"))
 AUTO_CLEAN = os.environ.get("SHARE_AUTO_CLEAN", "1") == "1"
 CLEAN_INTERVAL = int(os.environ.get("SHARE_CLEAN_INTERVAL", "300"))
 CLEAN_GRACE = int(os.environ.get("SHARE_CLEAN_GRACE", "0"))
+# 销毁区保留时长: 用完/过期先移入销毁区 (活跃列表不再显示, 内容立即清除,
+# 只留元数据可查), 满此时长后彻底删除记录。默认 24 小时。
+DESTROY_RETENTION = int(os.environ.get("SHARE_DESTROY_RETENTION", "86400"))
 
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 # provider / type 都只是标签, 但必须限制形状 —— 它们会进**文件路径**
@@ -535,7 +538,8 @@ def normalize_record(rec, provider: str, token: str):
         or "text/yaml; charset=utf-8"
     out["filename"] = _clean_filename(rec.get("filename", ""))
     out["meta"] = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
-    for k in ("created_at", "expires_at", "max_uses", "used_count", "last_used_at"):
+    for k in ("created_at", "expires_at", "max_uses", "used_count", "last_used_at",
+              "destroyed_at"):
         out[k] = max(0, _safe_int(rec.get(k, 0)))
     en = rec.get("enabled", True)
     if isinstance(en, bool):
@@ -546,6 +550,8 @@ def normalize_record(rec, provider: str, token: str):
         out["enabled"] = bool(en)
     else:
         out["enabled"] = True
+    out["destroy_reason"] = rec.get("destroy_reason") if rec.get(
+        "destroy_reason") in ("expired", "used_up") else ""
     return out
 
 
@@ -644,7 +650,9 @@ def list_records(provider: str, rtype: str = "") -> list:
 
 
 def effective_state(rec: dict, now: int) -> str:
-    """有效 / 已禁用 / 已过期 / 已用尽。只读判断, 不改记录。"""
+    """有效 / 已禁用 / 已过期 / 已用尽 / 已销毁。只读判断, 不改记录。"""
+    if _safe_int(rec.get("destroyed_at", 0)):
+        return "destroyed"
     if not rec.get("enabled", True):
         return "disabled"
     exp = _safe_int(rec.get("expires_at", 0))
@@ -672,6 +680,10 @@ def public_view(rec: dict, now: int) -> dict:
         "used_count": _used,
         "remaining_uses": (max(0, _mu - _used) if _mu else None),
         "last_used_at": rec.get("last_used_at", 0),
+        "destroyed_at": _safe_int(rec.get("destroyed_at", 0)) or None,
+        "destroy_reason": rec.get("destroy_reason") or None,
+        "purge_at": ((_safe_int(rec.get("destroyed_at", 0)) + DESTROY_RETENTION)
+                     if _safe_int(rec.get("destroyed_at", 0)) else None),
         "enabled": rec.get("enabled", True),
         "state": effective_state(rec, now),
         "content_type": rec.get("content_type", "text/plain; charset=utf-8"),
@@ -692,45 +704,66 @@ def public_view(rec: dict, now: int) -> dict:
     }
 
 
+def _destroy_record(rec: dict, now: int, reason: str) -> None:
+    """移入销毁区: 内容立即清除, 只留元数据 + 销毁时间/原因。"""
+    rec["destroyed_at"] = now
+    rec["destroy_reason"] = reason
+    rec["content"] = ""
+    save_record(rec)
+
+
 def cleanup_once(now: int | None = None, dry: bool = False) -> int:
-    """删除**已过期 / 已用尽**的记录, 返回删除条数。
+    """生命周期清理, 返回处理条数 (移入销毁区 + 彻底删除)。
 
-    ★ 判据与 effective_state() 完全一致 —— 不另立一套, 否则会出现
-      "面板显示已过期、但清理器认为还没到"这种两处漂移。
-
-    进程内/跨进程都走 share_lock: 清理与"扣次数"必须互斥, 否则可能把一条
-    正在被消费的记录删掉 (客户端拿到 200 之后记录没了, 用户看不到使用痕迹)。
+    - 已过期 / 已用尽 (且未禁用): 移入销毁区 (destroyed_at=now, 内容清除),
+      活跃列表从此不再显示, 销毁区可查 (state=destroyed)。
+    - 销毁满 DESTROY_RETENTION (默认 24h): 彻底删除记录。
+    - enabled == false 不动 (用户主动禁用是记录不是垃圾)。
+    CLEAN_GRACE 是失效后移入销毁区前的宽限, 默认 0 立即。
+    扫描+判定+写入全在 share_lock 内, 与扣次数互斥。
     """
     now = now or int(time.time())
-    # 扫描+判定+删除全在锁内: 扫描后管理员续期/重置次数/禁用的记录
-    # 不会被误删 (以前锁外扫描、锁内不复检直接删)。
     with share_lock():
-        dead = []
+        to_destroy, to_purge = [], []
         for provider in iter_providers():
             for rec in list_records(provider):
+                destroyed_at = _safe_int(rec.get("destroyed_at", 0))
+                if destroyed_at:
+                    if now >= destroyed_at + DESTROY_RETENTION:
+                        to_purge.append((provider, rec["token"]))
+                    continue
                 if not rec.get("enabled", True):
                     continue
                 exp = _safe_int(rec.get("expires_at", 0))
                 mu = _safe_int(rec.get("max_uses", 0))
                 used = _safe_int(rec.get("used_count", 0))
                 if exp and now >= exp + CLEAN_GRACE:
-                    dead.append((provider, rec["token"], "expired"))
+                    to_destroy.append((provider, rec, "expired"))
                 elif mu and used >= mu:
                     base = _safe_int(rec.get("last_used_at", 0)) or _safe_int(rec.get("created_at", 0))
                     if now >= base + CLEAN_GRACE:
-                        dead.append((provider, rec["token"], "used_up"))
+                        to_destroy.append((provider, rec, "used_up"))
         if dry:
-            for provider, token, why in dead:
-                log("cleanup(dry-run): 会删除 %s 记录 provider=%s token=%s (%s)"
-                    % (why, provider, token[:6] + "..", why))
-            return len(dead)
+            for provider, rec, why in to_destroy:
+                log("cleanup(dry-run): 会移入销毁区 %s provider=%s token=%s.."
+                    % (why, provider, rec["token"][:6]))
+            for provider, token in to_purge:
+                log("cleanup(dry-run): 会彻底删除 provider=%s token=%s.."
+                    % (provider, token[:6]))
+            return len(to_destroy) + len(to_purge)
         n = 0
-        for provider, token, why in dead:
+        for provider, rec, why in to_destroy:
+            _destroy_record(rec, now, why)
+            n += 1
+            log("cleanup: 移入销毁区 %s provider=%s token=%s.. (24h 后彻底删除)"
+                % (why, provider, rec["token"][:6]))
+        for provider, token in to_purge:
             if delete_record(provider, token):
                 n += 1
-                log("cleanup: 删除 %s 记录 provider=%s token=%s (%s)"
-                    % (why, provider, token[:6] + "..", why))
+                log("cleanup: 销毁期满彻底删除 provider=%s token=%s.."
+                    % (provider, token[:6]))
         return n
+
 
 def start_cleaner() -> None:
     """后台定时清理。AUTO_CLEAN=0 时完全不启动。"""
@@ -750,14 +783,14 @@ def start_cleaner() -> None:
     try:
         n = cleanup_once()
         if n:
-            log("启动清理: 删除 %d 条已失效记录" % n)
+            log("启动清理: 处理 %d 条记录 (移入销毁区/彻底删除)" % n)
     except Exception as e:  # noqa: BLE001
         log("启动清理异常: %s" % e)
 
     t = threading.Thread(target=loop, name="cleaner", daemon=True)
     t.start()
-    log("自动清理已启用: 每 %ds 一次, 宽限期 %ds (用完/过期的记录会被删除)"
-        % (CLEAN_INTERVAL, CLEAN_GRACE))
+    log("自动清理已启用: 每 %ds 一次, 宽限期 %ds (用完/过期移入销毁区, %ds 后彻底删除)"
+        % (CLEAN_INTERVAL, CLEAN_GRACE, DESTROY_RETENTION))
 
 
 
@@ -1177,6 +1210,7 @@ class Handler(BaseHTTPRequestHandler):
             provs[p] = {
                 "total": len(recs),
                 "active": sum(1 for r in recs if effective_state(r, now) == "active"),
+                "destroyed": sum(1 for r in recs if effective_state(r, now) == "destroyed"),
                 "node": sum(1 for r in recs if r.get("type") == "node"),
                 "config": sum(1 for r in recs if r.get("type") == "config"),
                 "file": sum(1 for r in recs if r.get("type") == "file"),
@@ -1215,10 +1249,11 @@ class Handler(BaseHTTPRequestHandler):
                 result = (404, b"not found\n", "text/plain; charset=utf-8", {})
             else:
                 state = effective_state(rec, int(time.time()))
-                if state in ("disabled", "expired", "used_up"):
-                    msg = {"disabled": b"disabled\n", "expired": b"expired\n",
-                           "used_up": b"used up\n"}[state]
-                    result = (410, msg, "text/plain; charset=utf-8", {})
+                if state in ("destroyed", "expired", "used_up"):
+                    # 已销毁/失效链接对外一律 404, 不泄露曾经存在
+                    result = (404, b"not found\n", "text/plain; charset=utf-8", {})
+                elif state == "disabled":
+                    result = (410, b"disabled\n", "text/plain; charset=utf-8", {})
                 else:
                     body = content_raw(rec)
                     if not body:
@@ -1251,6 +1286,10 @@ class Handler(BaseHTTPRequestHandler):
                             rec["used_count"] = _safe_int(rec.get("used_count", 0)) + 1
                             rec["last_used_at"] = int(time.time())
                             save_record(rec)
+                            # 次数刚用完: 立即移入销毁区, 活跃列表不再显示
+                            _mu = _safe_int(rec.get("max_uses", 0))
+                            if _mu and rec["used_count"] >= _mu:
+                                _destroy_record(rec, int(time.time()), "used_up")
                         if result is None:
                             result = (200, body, ctype, extra)
         return self._send(*result)
@@ -1433,7 +1472,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, "INVALID_TYPE", "invalid type",
                              allowed=list(VALID_TYPES), field="type")
         now = int(time.time())
-        recs = [public_view(r, now) for r in list_records(provider, rtype)]
+        # 惰性清理: 过期/用尽的先移入销毁区, 销毁期满的彻底删除,
+        # 保证列表即时准确, 不等后台周期。
+        try:
+            cleanup_once(now)
+        except Exception as e:  # noqa: BLE001 - 清理失败不拖垮列表
+            log("list 惰性清理异常: %s" % e)
+        state_filter = q.get("state", "").strip()
+        include_destroyed = q.get("include_destroyed", "") in ("1", "true", "yes")
+        recs = []
+        for r in list_records(provider, rtype):
+            st = effective_state(r, now)
+            if state_filter:
+                if st != state_filter:
+                    continue
+            elif st == "destroyed" and not include_destroyed:
+                continue  # 活跃列表不显示已销毁 (销毁区用 state=destroyed 查)
+            recs.append(public_view(r, now))
         recs.sort(key=lambda r: _safe_int(r.get("created_at", 0)), reverse=True)
         self._json(200, {"provider": provider, "count": len(recs), "shares": recs})
 

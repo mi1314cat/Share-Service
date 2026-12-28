@@ -77,13 +77,13 @@ class CoreTests(unittest.TestCase):
         st, rec = self.create(expires_at=int(time.time()) - 10, ttl=0)
         self.assertEqual(rec["state"], "expired")
         st, _ = self.req("GET", f"/share/{rec['token']}", admin=False)
-        self.assertEqual(st, 410)
+        self.assertEqual(st, 404)
         st, rec2 = self.create(max_uses=1)
         self.req("GET", f"/share/{rec2['token']}", admin=False)
         st, _ = self.req("GET", f"/share/{rec2['token']}", admin=False)
-        self.assertEqual(st, 410)
+        self.assertEqual(st, 404)
         st, one = self.req("GET", f"/api/v1/shares/{rec2['token']}?provider=xray")
-        self.assertEqual((one["state"], one["remaining_uses"]), ("used_up", 0))
+        self.assertEqual((one["state"], one["remaining_uses"]), ("destroyed", 0))
 
     def test_provider_isolation_and_error_codes(self):
         st, rec = self.create()
