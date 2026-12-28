@@ -446,9 +446,12 @@ cmd_show() {
     local out rc; out=$(api_or_die GET "/api/v1/shares/$tok?provider=$PROVIDER"); rc=$?
     (( rc == 0 )) || exit "$rc"
     if (( WANT_JSON )); then printf '%s' "$out"; echo; return 0; fi
-    printf '%s' "$out" | python3 -c '
-import sys, json, time
+    local shown_url; shown_url=$(public_url "$tok" 2>/dev/null || true)
+    printf '%s' "$out" | SHARE_SHOWN_URL="$shown_url" python3 -c '
+import sys, json, time, os
 r = json.load(sys.stdin)
+if isinstance(r, dict) and not r.get("url") and os.environ.get("SHARE_SHOWN_URL"):
+    r["url"] = os.environ["SHARE_SHOWN_URL"]
 if isinstance(r, dict) and "share" in r: r = r["share"]
 for k in ("token","provider","type","enabled","state","max_uses","used_count","remaining_uses","url",
           "created_at","expires_at","last_used_at","content_bytes","content_type","content_sha256"):
@@ -736,7 +739,9 @@ cmd_service() { # <install|uninstall|...>
             bash "$sh" "${a[@]}" ;;
         start)     systemctl start "$SERVICE"   && ok "已启动" ;;
         stop)      systemctl stop "$SERVICE"    && ok "已停止" ;;
-        restart)   systemctl restart "$SERVICE" && ok "已重启" ;;
+        restart)   systemctl restart "$SERVICE" || { err "重启失败"; return 1; }
+                   local _i; for _i in $(seq 1 20); do health_ok && break; sleep 0.5; done
+                   health_ok && ok "已重启" || { err "已重启但健康检查未通过"; return 1; } ;;
         *) die_usage "未知服务动作: $act" ;;
     esac
 }

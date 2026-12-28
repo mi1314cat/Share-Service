@@ -1,6 +1,6 @@
 # proxy-share-service
 
-当前版本 **1.4.0**（仓库根目录 `VERSION` 文件，与 `src/share_service.py` 的 `VERSION` 常量保持一致；`/health` 亦回报该版本）。
+当前版本 **1.5.1**（仓库根目录 `VERSION` 文件，与 `src/share_service.py` 的 `VERSION` 常量保持一致；`/api/v1/health` 亦回报该版本）。
 
 一个**公共的分享链接服务**：只管"怎么存、怎么发 Token、怎么限制时间和次数、怎么访问"。
 
