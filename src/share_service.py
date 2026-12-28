@@ -77,12 +77,34 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 API_VERSION = 1
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    """旧 env 里手改/迁移来的非法数值不能让服务启动即崩溃循环。
+
+    解析失败或越界时回落默认值并在 stderr 留痕（启动前校验的自愈面）；
+    合法值原样使用，不改变既有部署语义。"""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        print(f"warning: {name}={raw!r} 不是整数，回落 {default}",
+              file=sys.stderr)
+        return default
+    if not lo <= val <= hi:
+        print(f"warning: {name}={val} 超出 [{lo},{hi}]，回落 {default}",
+              file=sys.stderr)
+        return default
+    return val
+
 
 # ---- 配置 (全部来自环境变量; 安装器写 /etc/proxy-share-service/env) ----
 DATA_DIR = os.environ.get("SHARE_DATA_DIR", "/var/lib/proxy-share-service")
-PORT = int(os.environ.get("SHARE_PORT", "9443"))
+PORT = _env_int("SHARE_PORT", 9443, 1, 65535)
 # 对外可达地址, 只用于拼分享 URL 给调用方看。留空则健康检查里返回相对路径。
 PUBLIC_BASE_RAW = os.environ.get("SHARE_PUBLIC_BASE", "").strip()
 BIND_ADDR = os.environ.get("SHARE_BIND", "::")     # 默认双栈
@@ -97,7 +119,7 @@ TRUSTED_PROXIES = {
     p.strip() for p in os.environ.get(
         "SHARE_TRUSTED_PROXIES", "127.0.0.1,::1").split(",") if p.strip()
 }
-HSTS_MAX_AGE = int(os.environ.get("SHARE_HSTS_MAX_AGE", "15552000") or "0")
+HSTS_MAX_AGE = _env_int("SHARE_HSTS_MAX_AGE", 15552000, 0, 63072000)
 ADMIN_TOKEN_FILE = os.environ.get("SHARE_ADMIN_TOKEN_FILE",
                                   "/etc/proxy-share-service/admin.token")
 PORT_FILE = os.environ.get("SHARE_PORT_FILE", "/run/proxy-share-service/port")
@@ -109,7 +131,7 @@ ADMIN_LOOPBACK_ONLY = os.environ.get("SHARE_ADMIN_LOOPBACK_ONLY", "1") == "1"
 ADMIN_REJECT_FORWARDED = os.environ.get(
     "SHARE_ADMIN_REJECT_FORWARDED", "1").strip().lower() in ("1", "true", "yes", "on")
 # 端口被占时向后找多少个
-PORT_SCAN_RANGE = int(os.environ.get("SHARE_PORT_SCAN", "200"))
+PORT_SCAN_RANGE = _env_int("SHARE_PORT_SCAN", 200, 0, 5000)
 
 # ---- 自动清理 (用完 / 过期 的记录默认删除) ----
 #
@@ -125,11 +147,11 @@ PORT_SCAN_RANGE = int(os.environ.get("SHARE_PORT_SCAN", "200"))
 # SHARE_CLEAN_GRACE: 失效后保留多久再删 (默认 0 = 立即)。
 #   留个可调的口子是为了"想回看这条被谁用过"的场景, 默认按需求走立即删除。
 AUTO_CLEAN = os.environ.get("SHARE_AUTO_CLEAN", "1") == "1"
-CLEAN_INTERVAL = int(os.environ.get("SHARE_CLEAN_INTERVAL", "300"))
-CLEAN_GRACE = int(os.environ.get("SHARE_CLEAN_GRACE", "0"))
+CLEAN_INTERVAL = _env_int("SHARE_CLEAN_INTERVAL", 300, 30, 86400)
+CLEAN_GRACE = _env_int("SHARE_CLEAN_GRACE", 0, 0, 2592000)
 # 销毁区保留时长: 用完/过期先移入销毁区 (活跃列表不再显示, 内容立即清除,
 # 只留元数据可查), 满此时长后彻底删除记录。默认 24 小时。
-DESTROY_RETENTION = int(os.environ.get("SHARE_DESTROY_RETENTION", "86400"))
+DESTROY_RETENTION = _env_int("SHARE_DESTROY_RETENTION", 86400, 0, 2592000)
 
 TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 # provider / type 都只是标签, 但必须限制形状 —— 它们会进**文件路径**
@@ -137,7 +159,7 @@ LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 MAX_CONTENT = 4 * 1024 * 1024          # 4 MiB: 一份完整配置远远够用
 # 文件分享要宽松得多 (截图/PDF/小压缩包)。上限可调, 因为"多大算合理"取决于
 # 机器内存: content 是 JSON 里的一整块, 读一次要整块进内存。
-MAX_FILE_CONTENT = int(os.environ.get("SHARE_MAX_FILE_MB", "16")) * 1024 * 1024
+MAX_FILE_CONTENT = _env_int("SHARE_MAX_FILE_MB", 16, 1, 1024) * 1024 * 1024
 # 请求体上限: base64 把字节膨胀 4/3, 再留 JSON 包装的余量。
 MAX_BODY = MAX_FILE_CONTENT * 2 + 65536
 

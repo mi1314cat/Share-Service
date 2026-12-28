@@ -60,14 +60,14 @@
 # =============================================================
 set -uo pipefail
 
-SERVICE=proxy-share-service
-ETC=/etc/$SERVICE
+SERVICE="${PSS_SERVICE:-proxy-share-service}"
+ETC="${PSS_ETC_DIR:-/etc/$SERVICE}"
 ENV_FILE=$ETC/env
 TOKEN_FILE=$ETC/admin.token
-DATA_DIR=/var/lib/$SERVICE
-INSTALL_DIR=/opt/$SERVICE
-UNIT=/etc/systemd/system/$SERVICE.service
-PORT_FILE=/run/$SERVICE/port
+DATA_DIR="${PSS_DATA_DIR:-/var/lib/$SERVICE}"
+INSTALL_DIR="${PSS_INSTALL_DIR:-/opt/$SERVICE}"
+UNIT="${PSS_UNIT_FILE:-/etc/systemd/system/$SERVICE.service}"
+PORT_FILE="${PSS_PORT_FILE:-/run/$SERVICE/port}"
 FALLBACK_PORT="${PSS_PORT:-9443}"
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
@@ -166,7 +166,7 @@ api_code() { cat "$API_TMP" 2>/dev/null; }
 
 _api_exec() { # _api_exec <path> <curl 参数...>  -> stdout 只放响应体
     local path="$1"; shift
-    local out; out=$(curl "$@" -w $'\n%{http_code}' "http://127.0.0.1:$(svc_port)$path" 2>/dev/null) \
+    local out; out=$(curl --noproxy '*' "$@" -w $'\n%{http_code}' "http://127.0.0.1:$(svc_port)$path" 2>/dev/null) \
         || die_down "连不上服务 (127.0.0.1:$(svc_port)) —— 装了没跑? 端口对不对?"
     local code="${out##*$'\n'}"
     out="${out%$'\n'*}"
@@ -242,7 +242,7 @@ api_or_die() { # 4xx/5xx 直接按语义退出 (返回码由调用方透传)
 #   退出码 (尤其 4=记录不存在) 都会被压成 1, 调用方就判断不出"是没找到"
 #   还是"服务挂了"。
 
-health_ok() { curl -s --max-time 5 "http://127.0.0.1:$(svc_port)/api/v1/health" 2>/dev/null | grep -q '"status"'; }
+health_ok() { curl -s --noproxy '*' --max-time 5 "http://127.0.0.1:$(svc_port)/api/v1/health" 2>/dev/null | grep -q '"status"'; }
 
 jq_py() { python3 -c "$1" 2>/dev/null; }
 
@@ -620,7 +620,7 @@ cmd_file() {
     # 两边默认值一旦不同, 面板就会放行一个注定被 413 的文件, 用户白等一场。
     # 拿不到才退回本地 env。
     local lim
-    lim=$(curl -s --max-time 5 "http://127.0.0.1:$(svc_port)/api/v1/health" 2>/dev/null \
+    lim=$(curl -s --noproxy '*' --max-time 5 "http://127.0.0.1:$(svc_port)/api/v1/health" 2>/dev/null \
           | python3 -c 'import sys,json
 try: print(int(json.load(sys.stdin).get("max_file_bytes", 0)))
 except Exception: print(0)' 2>/dev/null)

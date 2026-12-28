@@ -37,14 +37,14 @@
 # =============================================================
 set -uo pipefail
 
-SERVICE=proxy-share-service
-ETC=/etc/$SERVICE
+SERVICE="${PSS_SERVICE:-proxy-share-service}"
+ETC="${PSS_ETC_DIR:-/etc/$SERVICE}"
 ENV_FILE=$ETC/env
 TOKEN_FILE=$ETC/admin.token
-DATA_DIR=/var/lib/$SERVICE
-INSTALL_DIR=/opt/$SERVICE
-UNIT=/etc/systemd/system/$SERVICE.service
-PORT_FILE=/run/$SERVICE/port
+DATA_DIR="${PSS_DATA_DIR:-/var/lib/$SERVICE}"
+INSTALL_DIR="${PSS_INSTALL_DIR:-/opt/$SERVICE}"
+UNIT="${PSS_UNIT_FILE:-/etc/systemd/system/$SERVICE.service}"
+PORT_FILE="${PSS_PORT_FILE:-/run/$SERVICE/port}"
 PREFERRED_PORT="${PSS_PORT:-9443}"
 REPO_RAW="${PSS_REPO_RAW:-https://raw.githubusercontent.com/mi1314cat/Share-Service/main}"
 TLS_MODE="${PSS_TLS_MODE:-}"
@@ -62,6 +62,31 @@ err(){ _c 31 "  ✗ $1"; }
 dim(){ _c 90 "    $1"; }
 
 need_root(){ [[ "${EUID:-$(id -u)}" -eq 0 ]] || { err "需要 root"; exit 1; }; }
+
+# 下载：先尊重现有代理变量，失败再直连重试。家里 TUN/旧客户端留下的
+# http_proxy 指向已失效端口时，一键不能因此装不上（SB 实锤同类问题）。
+dl_file() { # <url> <dest>
+    local url="$1" dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --max-time 30 "$url" -o "$dest" 2>/dev/null && return 0
+        curl -fsSL --noproxy '*' --max-time 30 "$url" -o "$dest" 2>/dev/null && return 0
+    fi
+    if command -v wget >/dev/null 2>&1; then
+        wget -qO "$dest" --timeout=30 "$url" 2>/dev/null && return 0
+        wget -qO "$dest" --no-proxy --timeout=30 "$url" 2>/dev/null && return 0
+    fi
+    rm -f "$dest"; return 1
+}
+
+# 启动前校验：新代码先验语法+关键标记，坏文件/旧缓存截断文件绝不替换现网。
+validate_service_src() { # <file>
+    [[ -s "$1" ]] || return 1
+    grep -q '^VERSION = ' "$1" && grep -q 'class Handler' "$1" || return 1
+    python3 - "$1" <<'PY' 2>/dev/null
+import sys
+compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")
+PY
+}
 
 # ---------------------------------------------------------------- 端口工具
 #
@@ -175,10 +200,10 @@ https_json(){ # <port> <path> <cert>  信任校验证书，绝不 -k
     local port="$1" path="$2" cert="$3" host out
     host="$(_probe_host_from_cert "$cert")"
     # 1) 系统 CA（公网证书/内网已信任 CA）
-    out="$(curl -sS --max-time 5 --resolve "$host:$port:127.0.0.1" \
+    out="$(curl -sS --noproxy '*' --max-time 5 --resolve "$host:$port:127.0.0.1" \
         "https://$host:$port$path" 2>/dev/null)" && { printf '%s' "$out"; return 0; }
     # 2) 显式信任该证书本身（自签/内网证书）
-    out="$(curl -sS --max-time 5 --cacert "$cert" --resolve "$host:$port:127.0.0.1" \
+    out="$(curl -sS --noproxy '*' --max-time 5 --cacert "$cert" --resolve "$host:$port:127.0.0.1" \
         "https://$host:$port$path" 2>/dev/null)" && { printf '%s' "$out"; return 0; }
     return 1
 }
@@ -192,7 +217,7 @@ health_json(){
     if [[ -n "$cert" && -n "$key" && "$mode" != "off" ]]; then
         https_json "$port" "/api/v1/health" "$cert"
     else
-        curl -s --max-time 5 "http://127.0.0.1:$port/api/v1/health" 2>/dev/null
+        curl -s --noproxy '*' --max-time 5 "http://127.0.0.1:$port/api/v1/health" 2>/dev/null
     fi
 }
 
@@ -223,28 +248,46 @@ do_check() {
 }
 
 # ---------------------------------------------------------------- 取源码
-fetch_src() { # <目标目录>
-    local dest="$1" self_dir
+fetch_src() { # <目标目录>  结果经 validate_service_src 校验才算成功
+    local dest="$1" self_dir src local_ver="" remote_ver="" vtmp
     self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    local src="${PSS_SRC_DIR:-$self_dir}"
-    mkdir -p "$dest"
+    src="${PSS_SRC_DIR:-$self_dir}"
+    mkdir -p "$dest" || return 1
     if [[ -f "$src/src/share_service.py" ]]; then
+        # 旧缓存防护：本地目录可能是很久以前的克隆/缓存。新 install.sh 配旧
+        # 源码静默装旧文件是 SB 实锤过的坑——与远端 VERSION 比对，不一致
+        # 就拉远端；远端不可达才用本地（离线安装不被拖死）。显式
+        # PSS_SRC_DIR 表示调用方指定源码，不做比对。
+        if [[ -z "${PSS_SRC_DIR:-}" && "$src" != "$INSTALL_DIR" ]]; then
+            local_ver=$(grep -m1 '^VERSION' "$src/src/share_service.py" | cut -d'"' -f2)
+            vtmp=$(mktemp)
+            if dl_file "$REPO_RAW/VERSION" "$vtmp"; then
+                remote_ver=$(head -1 "$vtmp" | tr -d ' \r')
+            fi
+            rm -f "$vtmp"
+            if [[ -n "$remote_ver" && -n "$local_ver" && "$remote_ver" != "$local_ver" ]]; then
+                warn "本地源码版本 $local_ver 与远端 $remote_ver 不一致（旧缓存？），改拉远端"
+                if dl_file "$REPO_RAW/src/share_service.py" "$dest/share_service.py" \
+                   && validate_service_src "$dest/share_service.py"; then
+                    return 0
+                fi
+                warn "远端拉取失败，回落本地源码 $local_ver"
+            fi
+        fi
         cp -f "$src/src/share_service.py" "$dest/share_service.py" || return 1
+        validate_service_src "$dest/share_service.py" || {
+            err "本地 share_service.py 校验失败（语法/标记），拒绝安装"; return 1; }
         return 0
     fi
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --max-time 30 "$REPO_RAW/src/share_service.py" -o "$dest/share_service.py" && return 0
-    fi
-    if command -v wget >/dev/null 2>&1; then
-        wget -qO "$dest/share_service.py" --timeout=30 "$REPO_RAW/src/share_service.py" && return 0
-    fi
-    return 1
+    dl_file "$REPO_RAW/src/share_service.py" "$dest/share_service.py" || return 1
+    validate_service_src "$dest/share_service.py" || {
+        err "下载的 share_service.py 校验失败，拒绝安装"; return 1; }
 }
 
 # 面板与安装器本体也要落到 $INSTALL_DIR：一键新装后用户靠 panel.sh 进菜单，
 # PCC 也固定调用 $INSTALL_DIR/panel.sh；panel 的 install/upgrade/uninstall
 # 又靠同目录 install.sh。只装 share_service.py 会让三者全部找不到文件。
-# 原子替换（tmp+mv），避免覆盖正在运行的 install.sh 本体。
+# 原子替换（tmp+mv），避免覆盖正在运行的 install.sh 本体；替换前 bash -n。
 fetch_aux() {
     local self_dir src f tmp
     self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -257,19 +300,12 @@ fetch_aux() {
         elif [[ "$src" == "$INSTALL_DIR" && -f "$INSTALL_DIR/$f" && -z "${PSS_SRC_DIR:-}" ]]; then
             # 从已安装目录运行（如 panel 调 upgrade）：本地没有更新源，
             # 尝试远端刷新，拉不到就保留现有文件不算失败。
-            if command -v curl >/dev/null 2>&1; then
-                curl -fsSL --max-time 30 "$REPO_RAW/$f" -o "$tmp" 2>/dev/null || { rm -f "$tmp"; continue; }
-            elif command -v wget >/dev/null 2>&1; then
-                wget -qO "$tmp" --timeout=30 "$REPO_RAW/$f" 2>/dev/null || { rm -f "$tmp"; continue; }
-            else
-                continue
-            fi
-        elif command -v curl >/dev/null 2>&1; then
-            curl -fsSL --max-time 30 "$REPO_RAW/$f" -o "$tmp" || { rm -f "$tmp"; return 1; }
-        elif command -v wget >/dev/null 2>&1; then
-            wget -qO "$tmp" --timeout=30 "$REPO_RAW/$f" || { rm -f "$tmp"; return 1; }
+            dl_file "$REPO_RAW/$f" "$tmp" || { rm -f "$tmp"; continue; }
         else
-            return 1
+            dl_file "$REPO_RAW/$f" "$tmp" || { rm -f "$tmp"; return 1; }
+        fi
+        if ! bash -n "$tmp" 2>/dev/null; then
+            rm -f "$tmp"; err "$f 语法校验失败，拒绝替换"; return 1
         fi
         chmod 755 "$tmp" && mv -f "$tmp" "$INSTALL_DIR/$f" || { rm -f "$tmp"; return 1; }
     done
@@ -309,7 +345,18 @@ do_install() {
             else
                 warn "panel.sh/install.sh 刷新失败（服务本身不受影响）"
             fi
-            ok "已存在且运行正常 —— 直接复用, 未做任何改动"
+            # 健康不等于最新：用户重跑一键多半是来更新的。旧逻辑直接复用
+            # 旧代码且不重启，用户以为升级了其实没有（SB 同类实锤）。
+            # 拉一份新代码比对：不同就走 upgrade（保端口/数据/密钥并重启，
+            # 健康失败自动回滚）；拉不到才纯复用并明说。
+            local _utmp; _utmp=$(mktemp -d)
+            if fetch_src "$_utmp" && ! cmp -s "$_utmp/share_service.py" "$INSTALL_DIR/share_service.py"; then
+                rm -rf "$_utmp"
+                warn "检测到新版本代码 —— 自动升级并重启（端口/数据/密钥不变）"
+                do_upgrade; return $?
+            fi
+            rm -rf "$_utmp"
+            ok "已存在且运行正常 —— 直接复用（代码已是最新或远端暂不可达）"
             local p; p=$(current_port)
             printf '  端口: %s\n' "$p"
             printf '  版本: %s\n' "$(printf '%s' "$h" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("version","?"))' 2>/dev/null)"
@@ -373,11 +420,18 @@ do_install() {
         ok "沿用已有管理密钥"
     fi
 
-    # ---- 代码 ----
-    if ! fetch_src "$INSTALL_DIR"; then
+    # ---- 代码 ---- 先落临时目录校验，再原子替换；旧版留 .bak 供回滚。
+    local _ctmp; _ctmp=$(mktemp -d) || return 1
+    if ! fetch_src "$_ctmp"; then
         err "取不到 share_service.py (本地没有, 远端也拉不到)"
-        return 1
+        rm -rf "$_ctmp"; return 1
     fi
+    [[ -f "$INSTALL_DIR/share_service.py" ]] && \
+        cp -f "$INSTALL_DIR/share_service.py" "$INSTALL_DIR/share_service.py.bak"
+    install -m 755 "$_ctmp/share_service.py" "$INSTALL_DIR/.share_service.py.new" \
+        && mv -f "$INSTALL_DIR/.share_service.py.new" "$INSTALL_DIR/share_service.py" \
+        || { err "写入服务代码失败"; rm -rf "$_ctmp"; return 1; }
+    rm -rf "$_ctmp"
     chmod 755 "$INSTALL_DIR/share_service.py"
     ok "服务代码已就位 $INSTALL_DIR/share_service.py"
     dim "版本: $(grep -m1 '^VERSION' "$INSTALL_DIR/share_service.py" | cut -d'"' -f2)"
@@ -534,6 +588,13 @@ EOF
         fi
     else
         err "服务未通过健康检查 —— 看 journalctl -u $SERVICE -n 30"
+        if [[ -f "$INSTALL_DIR/share_service.py.bak" ]]; then
+            warn "回滚旧版代码并重启"
+            mv -f "$INSTALL_DIR/share_service.py.bak" "$INSTALL_DIR/share_service.py"
+            systemctl restart "$SERVICE" >/dev/null 2>&1; sleep 1
+            svc_active && [[ -n "$(health_json)" ]] && ok "已回滚并恢复健康" \
+                || err "回滚后仍不健康 —— 看 journalctl -u $SERVICE -n 30"
+        fi
         return 1
     fi
 
