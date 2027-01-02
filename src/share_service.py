@@ -77,7 +77,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
-VERSION = "1.5.4"
+VERSION = "1.5.5"
 API_VERSION = 1
 
 
@@ -194,7 +194,13 @@ def _is_loopback_host(host: str) -> bool:
     if h == "localhost":
         return True
     try:
-        return ipaddress.ip_address(h).is_loopback
+        ip = ipaddress.ip_address(h)
+        # 双栈绑定 :: 时 IPv4 回环 peer 是 ::ffff:127.0.0.1，
+        # is_loopback 对它返回 False，管理 API 恒 401（清装实测）。
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            ip = mapped
+        return ip.is_loopback
     except ValueError:
         return False
 

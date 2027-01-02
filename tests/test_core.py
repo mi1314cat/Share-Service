@@ -233,3 +233,12 @@ class LegacyCompatTests(CoreTests):
         # 旧错误体 error 字段保留
         st, err = self.req("GET", "/api/v1/shares?provider=sing-box", admin=False)
         self.assertEqual(err["error"], "unauthorized")
+
+class LoopbackMappedTests(unittest.TestCase):
+    def test_ipv4_mapped_loopback(self):
+        # 双栈绑定 :: 时 IPv4 回环 peer 是 ::ffff:127.0.0.1，
+        # 判定漏了它会导致管理 API 恒 401（干净服务器清装实测）。
+        m = _load()
+        self.assertTrue(m._is_loopback_host("::ffff:127.0.0.1"))
+        self.assertTrue(m._is_loopback_host("127.0.0.1"))
+        self.assertFalse(m._is_loopback_host("::ffff:8.8.8.8"))
